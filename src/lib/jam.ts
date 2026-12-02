@@ -18,17 +18,20 @@ every jam branch in the transport, the queue store and playTrack lands here.
 on the native engine there is no spirc: its connect device hands what
 social-connect sends it to useNativeConnect, and the native section at the
 bottom keeps the same `connect` state from those commands and plays it on the
-local player. only joining works there; hosting needs librespot for now. */
+local player. a native host is the other way round (see the last section):
+the app's own queue is the jam's, its device publishes it, and guests' edits
+arrive as connect commands that change it. */
 
 import type { TrackItem } from "../types/spotify";
 import {
   connectAddToQueue, connectLoadTracks, connectNext, connectPrev, connectSetRepeat,
-  connectSetShuffle, connectSkipTo, getConnectState, jamHold, jamLoadPaused, pausePlayback,
-  playLocal, resumePlayback, seekPlayback, type ConnectQueueEntry, type ConnectState,
+  connectSetShuffle, connectSkipTo, getConnectState, jamHold, jamLoadPaused, nativeConnectQueue,
+  pausePlayback, playLocal, resumePlayback, seekPlayback, type ConnectQueueEntry, type ConnectState,
+  type NativeQueueEntry,
 } from "../api/playback";
 import { getTracksMetadata } from "../api/internal";
 import { jamCommand, type JamCommand } from "../api/social";
-import { jamRole, useJamStore } from "../store/jam.store";
+import { jamRole, nativeHost, useJamStore } from "../store/jam.store";
 import { usePlayerStore } from "../store/player.store";
 import { useQueueStore } from "../store/queue.store";
 import { toast } from "../store/toast.store";
@@ -261,6 +264,8 @@ export function jamPlay(id: string): Promise<void> {
 /* the host starting a jam: hand spirc the app's queue first so the jam starts
    with it (and guests see what's coming), keeping the song that's playing */
 export async function seedJamFromLocal(): Promise<void> {
+  // the native device already publishes the app's queue
+  if (nativeEngine) return;
   const p = usePlayerStore.getState();
   if (!p.currentTrack) return;
   const queue = useQueueStore.getState().queue.map((t) => t.id);
@@ -302,9 +307,11 @@ let nativeStarts = 0;
 
 export function setJamEngine(native: boolean): void {
   nativeEngine = native;
+  useJamStore.getState().setNative(native);
 }
 
-export const isNativeJam = (): boolean => nativeEngine && !!useJamStore.getState().session;
+// a native jam guest (a native host keeps the app's own queue)
+export const isNativeJam = (): boolean => nativeEngine && !!useJamStore.getState().session && !nativeHost();
 
 const entry = (id: string, provider = "context", queuedBy: string | null = null): ConnectQueueEntry => ({
   uri: idToUri(id), uid: "", provider, queued_by: queuedBy,
@@ -375,7 +382,7 @@ function nativeAdvance(): void {
 
 export type NativeJamMsg =
   | { action: "transfer" | "play"; track_id: string | null; position_ms: number; paused: boolean; context_uri: string | null; queue: string[] }
-  | { action: "set_queue"; tracks: Array<{ id: string; uri: string; uid: string; provider: string; queued_by: string | null }> }
+  | { action: "set_queue"; tracks: Array<{ id: string; uri: string; uid: string; provider: string; queued_by: string | null }>; queue_revision?: string | null }
   | { action: "queue"; track_id: string; queued_by?: string | null }
   | { action: "skip_to"; track_id: string }
   | { action: "next" | "prev" }
@@ -385,7 +392,8 @@ export type NativeJamMsg =
 /* a command the native device took while in a jam. returns whether it was the
    jam's to handle; outside a jam everything follows the device's usual path */
 export function nativeJamCommand(msg: NativeJamMsg): boolean {
-  if (!useJamStore.getState().session) return false;
+  // a host's commands change the app's queue, like any remote's
+  if (!useJamStore.getState().session || nativeHost()) return false;
   switch (msg.action) {
     case "transfer":
     case "play": {
@@ -514,7 +522,7 @@ export function jamTrackEnded(trackId: string | null | undefined): void {
    answer) what the player and the app's queue hold right now */
 async function nativeResync(force: boolean): Promise<void> {
   const jam = useJamStore.getState();
-  if (!jam.session) return;
+  if (!jam.session || nativeHost()) return;
   if (jam.connect?.track) {
     await syncNowPlaying(jam.connect, force);
     return;
@@ -529,4 +537,182 @@ async function nativeResync(force: boolean): Promise<void> {
     is_playing: p.isPlaying,
     is_paused: !p.isPlaying,
   });
+}
+
+// ── native engine (host) ─────────────────────────────────────────────────
+//
+// nothing to mirror: the app's queue is the jam's. its device publishes it
+// (prev/next_tracks in its connect state, native/connect.rs) whenever it
+// changes, and guests' edits come back as connect commands (add_to_queue,
+// set_queue, skip, ...) that useNativeConnect applies like any remote's. what
+// the queue store doesn't keep is kept here, per entry object: the uid remotes
+// name it by, whether it was queued (not the playing list), and who queued it.
+
+interface Tag { uid: string; queued: boolean; by: string | null }
+const tags = new WeakMap<TrackItem, Tag>();
+let uidSeq = 0;
+
+function tagOf(t: TrackItem): Tag {
+  let tag = tags.get(t);
+  if (!tag) {
+    tag = { uid: `musique-${++uidSeq}`, queued: false, by: null };
+    tags.set(t, tag);
+  }
+  return tag;
+}
+
+// who queued an entry, as the jam's member id (the queue panel shows them)
+export const queuedBy = (t: TrackItem): string | null => (useJamStore.getState().session ? tags.get(t)?.by ?? null : null);
+
+// NEXT_CARRIED in native/connect.rs: the window guests see, and edit
+const PUBLISHED = 80;
+
+const me = (): string | null =>
+  useJamStore.getState().session?.members.find((m) => m.is_current_user)?.id ?? null;
+
+/* a song added to the jam this device hosts: after what people added before
+   it, ahead of the playing list, as spotify queues. `by` is the guest who
+   added it; none is this account */
+export function nativeHostEnqueue(track: TrackItem, by: string | null = null): void {
+  const row = { ...track };
+  tags.set(row, { uid: `musique-${++uidSeq}`, queued: true, by: by ?? me() });
+  const q = useQueueStore.getState().queue;
+  let at = 0;
+  while (at < q.length && tags.get(q[at])?.queued) at++;
+  // the caller (a track row's +, a menu) says it was added
+  useQueueStore.getState().setQueue([...q.slice(0, at), row, ...q.slice(at)]);
+}
+
+export type SetQueueRow = { id: string; uid: string; provider: string; queued_by: string | null };
+
+// the uids of the next tracks as last published: what a remote's set_queue can rearrange
+let published = new Set<string>();
+// the same for the last few publishes, by queue_revision: an edit names the one it saw
+const revisions = new Map<string, Set<string>>();
+
+/* a remote replaced what comes next (a jam guest reordered or removed songs):
+   the next tracks it saw published. it may be a beat behind the queue, so
+   only entries it saw can go (a song the player has moved on to, or one
+   since played, is not added back), and what it never saw (episodes, a song
+   queued meanwhile, the queue past the window) stays where it was */
+export async function nativeSetQueue(rows: SetQueueRow[], revision?: string | null): Promise<void> {
+  const base = (revision && revisions.get(revision)) || published;
+  const known = (items: TrackItem[]) => new Set(items.map((t) => tagOf(t).uid));
+  const played = () => {
+    const current = usePlayerStore.getState().currentTrack;
+    return known([...useQueueStore.getState().history, ...(current ? [current] : [])]);
+  };
+  const before = known(useQueueStore.getState().queue);
+  const fresh = rows.filter((r) => !r.uid || (!before.has(r.uid) && !played().has(r.uid)));
+  const missing = [...new Set(fresh.map((r) => r.id))];
+  const fetched = missing.length ? await getTracksMetadata(missing).catch(() => []) : [];
+  const byId = new Map(fetched.map((t) => [t.id, t]));
+
+  // the queue as it is now, after the metadata wait
+  const queue = useQueueStore.getState().queue;
+  const gone = played();
+  const byUid = new Map(queue.map((t) => [tagOf(t).uid, t]));
+  const placed = rows.flatMap((r) => {
+    if (r.uid && gone.has(r.uid)) return [];
+    const kept = r.uid ? byUid.get(r.uid) : undefined;
+    const found = byId.get(r.id);
+    const track = kept ?? (found && (!r.uid || !before.has(r.uid)) ? { ...found } : null);
+    if (!track) return [];
+    const tag = tagOf(track);
+    if (!kept && r.uid) tag.uid = r.uid;
+    tag.queued = r.provider === "queue";
+    tag.by = tag.queued ? r.queued_by ?? tag.by : null;
+    return [track];
+  });
+  const named = new Set(placed);
+  // published entries are slots the edit fills in its order; the rest keep their place
+  const seen = (t: TrackItem) => base.has(tagOf(t).uid) && !named.has(t);
+  const slot = (t: TrackItem) => base.has(tagOf(t).uid) || named.has(t);
+  let end = 0;
+  queue.forEach((t, i) => {
+    if (slot(t)) end = i + 1;
+  });
+  const next: TrackItem[] = [];
+  let k = 0;
+  for (const t of queue.slice(0, end)) {
+    if (!slot(t)) next.push(t);
+    else if (k < placed.length) next.push(placed[k++]);
+    else if (!seen(t)) next.push(t);
+  }
+  next.push(...placed.slice(k), ...queue.slice(end));
+  // an entry the edit moved earlier was also met at its old slot
+  const once = new Set<TrackItem>();
+  useQueueStore.getState().setQueue(next.filter((t) => !once.has(t) && !!once.add(t)));
+}
+
+const wire = (t: TrackItem, jam: boolean): NativeQueueEntry => {
+  const tag = tagOf(t);
+  // who added it means nothing once the jam is over
+  return { id: t.id, uid: tag.uid, provider: tag.queued ? "queue" : "context", added_by: jam ? tag.by : null };
+};
+
+let publishTimer: ReturnType<typeof setTimeout> | null = null;
+let lastSent = "";
+
+function publishNativeQueue(): void {
+  publishTimer = null;
+  if (!nativeEngine) return;
+  const session = useJamStore.getState().session;
+  const q = useQueueStore.getState();
+  const { currentTrack: current, isRemotePlayback } = usePlayerStore.getState();
+  const track = (t: TrackItem) => !isEpisodeId(t.id);
+  const out = (t: TrackItem) => wire(t, !!session);
+  /* a guest's device follows the jam's queue, which isn't the app's; and
+     while another device plays, the app's queue isn't what plays (its
+     now-playing is that device's, renewed on every poll) */
+  const queue = (session && !session.is_host) || isRemotePlayback ? null : {
+    current: current && track(current) ? out(current) : null,
+    prev: q.history.slice(-20).filter(track).map(out),
+    next: q.queue.slice(0, PUBLISHED).filter(track).map(out),
+    context_uri: q.contextUri,
+    shuffle: q.shuffle,
+    repeat: q.repeat,
+  };
+  const uids = new Set(queue?.next.map((e) => e.uid) ?? []);
+  published = uids;
+  const key = JSON.stringify(queue);
+  if (key === lastSent) return;
+  lastSent = key;
+  nativeConnectQueue(queue)
+    .then((revision) => {
+      if (!revision) return;
+      revisions.set(revision, uids);
+      if (revisions.size > 8) revisions.delete(revisions.keys().next().value!);
+    })
+    .catch(() => {
+      lastSent = "";
+    });
+}
+
+function schedulePublish(): void {
+  if (!nativeEngine) return;
+  if (publishTimer) clearTimeout(publishTimer);
+  // a skip changes the queue and the song a beat apart: one report for both
+  publishTimer = setTimeout(publishNativeQueue, 150);
+}
+
+/* keep the native device's published queue in step with the app's. mounted
+   once (useNativeConnect); returns the unsubscribe */
+export function followNativeQueue(): () => void {
+  const offs = [
+    useQueueStore.subscribe((s, p) => {
+      if (s.queue !== p.queue || s.history !== p.history || s.shuffle !== p.shuffle || s.repeat !== p.repeat || s.contextUri !== p.contextUri) schedulePublish();
+    }),
+    usePlayerStore.subscribe((s, p) => {
+      if (s.currentTrack !== p.currentTrack || s.isRemotePlayback !== p.isRemotePlayback) schedulePublish();
+    }),
+    useJamStore.subscribe((s, p) => {
+      if (s.session !== p.session || s.native !== p.native) schedulePublish();
+    }),
+  ];
+  schedulePublish();
+  return () => {
+    offs.forEach((off) => off());
+    if (publishTimer) clearTimeout(publishTimer);
+  };
 }

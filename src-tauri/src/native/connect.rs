@@ -39,6 +39,10 @@ const PLAYER_STATE_CHANGED: u64 = 4;
 const VOLUME_CHANGED: u64 = 5;
 /// connect-state `MemberType::CONNECT_STATE`
 const CONNECT_STATE: u64 = 2;
+/// How much of the queue is published either side of the current track
+/// (Sonora carries 80 ahead): the window a jam's guests and remotes see.
+pub(super) const NEXT_CARRIED: usize = 80;
+pub(super) const PREV_CARRIED: usize = 20;
 
 struct Running {
     task: tokio::task::JoinHandle<()>,
@@ -108,6 +112,67 @@ pub(super) struct Snapshot {
     pub position_ms: u32,
     pub duration_ms: u64,
     pub volume:      u32,
+    pub queue:       Option<Arc<Queue>>,
+}
+
+/// A queue row as the interface hands it over: whether it was queued or comes
+/// from the playing context, and in a jam who added it.
+#[derive(Clone, Debug, PartialEq, Default, serde::Deserialize)]
+pub struct QueueEntry {
+    pub id:       String,
+    #[serde(default)]
+    pub uid:      String,
+    #[serde(default)]
+    pub added_by: Option<String>,
+    #[serde(default)]
+    pub provider: String,
+}
+
+/// The interface's queue around the current track. The interface owns it; the
+/// device publishes it (prev/next_tracks), which is what a jam's guests and
+/// other Spotify apps read.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Queue {
+    pub current:        Option<QueueEntry>,
+    pub prev:           Vec<QueueEntry>,
+    pub next:           Vec<QueueEntry>,
+    pub context_uri:    Option<String>,
+    pub shuffle:        bool,
+    pub repeat_context: bool,
+    pub repeat_track:   bool,
+    pub revision:       String,
+}
+
+impl Queue {
+    /// Trimmed to the published window, with its `queue_revision`: a hash
+    /// over what a remote can address (uri, uid, provider), as Sonora does.
+    pub fn sealed(mut self) -> Self {
+        use std::hash::{Hash, Hasher};
+        self.next.truncate(NEXT_CARRIED);
+        let drop = self.prev.len().saturating_sub(PREV_CARRIED);
+        self.prev.drain(..drop);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for e in self.prev.iter().chain(&self.current).chain(&self.next) {
+            e.id.hash(&mut hasher);
+            e.uid.hash(&mut hasher);
+            e.provider.hash(&mut hasher);
+        }
+        self.revision = hasher.finish().to_string();
+        self
+    }
+}
+
+static QUEUE: std::sync::Mutex<Option<Arc<Queue>>> = std::sync::Mutex::new(None);
+
+/// The interface's queue changed. `None`: nothing of ours to publish (a jam
+/// guest follows the jam's queue, not its own). Returns its revision, which a
+/// remote's `set_queue` names as the queue it edited.
+pub fn set_queue(queue: Option<Queue>) -> Option<String> {
+    let queue = queue.map(|q| Arc::new(q.sealed()));
+    let revision = queue.as_ref().map(|q| q.revision.clone());
+    *QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = queue;
+    poke();
+    revision
 }
 
 async fn snapshot(app: &AppHandle) -> Snapshot {
@@ -129,7 +194,8 @@ async fn snapshot(app: &AppHandle) -> Snapshot {
     };
     drop(guard);
     let duration_ms = track.as_deref().map(super::player::duration_of).unwrap_or(0);
-    Snapshot { track, playing, position_ms, duration_ms, volume: level * 65535 / 100 }
+    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    Snapshot { track, playing, position_ms, duration_ms, volume: level * 65535 / 100, queue }
 }
 
 /// Who the device is.
@@ -162,7 +228,9 @@ pub(super) fn state_body(who: &Identity, report: &Report, snap: &Snapshot, reaso
         .varint(16, 1) // is_controllable
         .varint(19, 1) // supports_transfer_command
         .varint(20, 1) // supports_command_request
-        .varint(23, 1); // supports_gzip_pushes
+        .varint(22, 1) // needs_full_player_state
+        .varint(23, 1) // supports_gzip_pushes
+        .varint(25, 1); // supports_set_options_command
     let info = Msg::new()
         .varint(1, 1)
         .varint(2, snap.volume as u64)
@@ -178,16 +246,39 @@ pub(super) fn state_body(who: &Identity, report: &Report, snap: &Snapshot, reaso
     let mut player = Msg::new().varint(1, now_ms()).double(9, 1.0);
     if let Some(id) = &snap.track {
         let uri = format!("spotify:track:{id}");
+        let queue = snap.queue.as_deref();
+        // a lone song is its own context
+        let context = queue.and_then(|q| q.context_uri.as_deref()).filter(|c| !c.is_empty()).unwrap_or(&uri);
+        // the interface's row for the song, unless the player has moved on
+        let current = queue
+            .and_then(|q| q.current.clone())
+            .filter(|c| c.id == *id)
+            .unwrap_or_else(|| QueueEntry { id: id.clone(), ..Default::default() });
+        let flag = |f: fn(&Queue) -> bool| queue.is_some_and(f) as u64;
+        let options = Msg::new()
+            .varint(1, flag(|q| q.shuffle))
+            .varint(2, flag(|q| q.repeat_context))
+            .varint(3, flag(|q| q.repeat_track));
         player = player
-            .string(2, &uri)
-            .msg(7, Msg::new().string(1, &uri).string(6, "context"))
+            .string(2, context)
+            .string(3, &format!("context://{context}"))
+            .msg(7, provided(&current, context))
             .string(8, who.playback_id)
             .varint(10, snap.position_ms as u64)
             .varint(11, snap.duration_ms)
             .varint(12, 1) // a track is loaded
             .varint(13, (!snap.playing) as u64)
-            .msg(16, Msg::new())
-            .string(23, who.session_id);
+            .msg(16, options);
+        for e in queue.map(|q| q.prev.as_slice()).unwrap_or_default() {
+            player = player.msg(19, provided(e, context));
+        }
+        for e in queue.map(|q| q.next.as_slice()).unwrap_or_default() {
+            player = player.msg(20, provided(e, context));
+        }
+        player = player.string(23, who.session_id);
+        if let Some(q) = queue {
+            player = player.string(24, &q.revision);
+        }
     }
     Msg::new()
         .msg(2, Msg::new().msg(1, info).msg(2, player))
@@ -200,6 +291,26 @@ pub(super) fn state_body(who: &Identity, report: &Report, snap: &Snapshot, reaso
         .varint(9, report.started_at)
         .varint(12, now_ms())
         .into_vec()
+}
+
+/// A connect-state `ProvidedTrack` (Sonora's `for_queue`): a queued song says
+/// so and, in a jam, who added it.
+fn provided(e: &QueueEntry, context: &str) -> Msg {
+    let entry = |k: &str, v: &str| Msg::new().string(1, k).string(2, v);
+    let queued = e.provider == "queue";
+    let mut m = Msg::new()
+        .string(1, &format!("spotify:track:{}", e.id))
+        .string(2, &e.uid)
+        .msg(3, entry("context_uri", context))
+        .msg(3, entry("entity_uri", context));
+    if queued {
+        m = m.msg(3, entry("is_queued", "true"));
+    }
+    if let Some(by) = e.added_by.as_deref().filter(|b| !b.is_empty()) {
+        m = m.msg(3, entry("added_by", by));
+    }
+    let provider = if e.provider.is_empty() { "context" } else { e.provider.as_str() };
+    m.string(6, provider)
 }
 
 /// The devices in a connect-state `Cluster` (the PUT's answer): (id, name),
@@ -530,7 +641,7 @@ impl Device {
     /// running on.
     fn changed(&self, snap: &Snapshot) -> bool {
         let Some((at, last)) = &self.sent else { return true };
-        if last.track != snap.track || last.playing != snap.playing || last.volume != snap.volume {
+        if last.track != snap.track || last.playing != snap.playing || last.volume != snap.volume || last.queue != snap.queue {
             return true;
         }
         let expected = if last.playing { last.position_ms as u64 + at.elapsed().as_millis() as u64 } else { last.position_ms as u64 };
@@ -550,7 +661,7 @@ impl Device {
             self.started_at = now_ms();
         }
         if self.changed(&snap) {
-            let volume_only = self.sent.as_ref().is_some_and(|(_, s)| s.volume != snap.volume && s.track == snap.track && s.playing == snap.playing);
+            let volume_only = self.sent.as_ref().is_some_and(|(_, s)| s.volume != snap.volume && s.track == snap.track && s.playing == snap.playing && s.queue == snap.queue);
             self.put(&snap, if volume_only { VOLUME_CHANGED } else { PLAYER_STATE_CHANGED }).await;
         }
     }
@@ -677,7 +788,7 @@ impl Device {
             "set_queue" => {
                 let tracks: Vec<Value> =
                     command["next_tracks"].as_array().into_iter().flatten().filter_map(queue_entry).collect();
-                emit(json!({ "action": "set_queue", "tracks": tracks }));
+                emit(json!({ "action": "set_queue", "tracks": tracks, "queue_revision": command["queue_revision"].as_str() }));
                 true
             }
             // smart shuffle's lens on the playing context; nothing to change here
@@ -783,7 +894,7 @@ fn header<'a>(v: &'a Value, name: &str) -> Option<&'a str> {
 }
 
 /// A dealer payload: base64, gzipped when the headers say so.
-fn decode_payload(envelope: &Value, raw: &str) -> Option<Vec<u8>> {
+pub(super) fn decode_payload(envelope: &Value, raw: &str) -> Option<Vec<u8>> {
     let bytes = base64::engine::general_purpose::STANDARD.decode(raw).ok()?;
     if header(envelope, "Transfer-Encoding").is_some_and(|e| e.eq_ignore_ascii_case("gzip")) {
         let mut out = Vec::new();
@@ -992,6 +1103,87 @@ mod tests {
         assert_eq!(skip_target(&json!({ "endpoint": "skip_next" })), None);
         // an episode named is no jump: the command falls through to a plain skip
         assert_eq!(skip_target(&json!({ "endpoint": "skip_next", "track": { "uri": "spotify:episode:e" } })), None);
+    }
+
+    #[test]
+    fn publishes_the_queue() {
+        let entry = |id: &str, uid: &str, provider: &str, by: Option<&str>| QueueEntry {
+            id: id.into(),
+            uid: uid.into(),
+            provider: provider.into(),
+            added_by: by.map(str::to_string),
+        };
+        let queue = Queue {
+            current: Some(entry("cur", "u0", "context", None)),
+            prev: (0..30).map(|i| entry(&format!("p{i}"), "", "context", None)).collect(),
+            next: std::iter::once(entry("aaa", "u1", "queue", Some("pal")))
+                .chain((0..100).map(|i| entry(&format!("n{i}"), "", "context", None)))
+                .collect(),
+            context_uri: Some("spotify:playlist:x".into()),
+            shuffle: true,
+            repeat_track: true,
+            ..Default::default()
+        }
+        .sealed();
+        let snap = Snapshot { track: Some("cur".into()), playing: true, queue: Some(Arc::new(queue.clone())), ..Default::default() };
+        let body = state_body(
+            &Identity { id: "dev", name: "M", session_id: "s", playback_id: "p" },
+            &Report { message_id: 1, active: true, last_sender: "", last_command: 0, started_at: 0 },
+            &snap,
+            PLAYER_STATE_CHANGED,
+        );
+        let f = Fields::parse(&body).unwrap();
+        let device = f.msg(2).unwrap();
+        let caps = device.msg(1).unwrap().msg(4).unwrap();
+        assert_eq!(caps.varint(22), Some(1), "needs_full_player_state");
+        assert_eq!(caps.varint(25), Some(1), "supports_set_options_command");
+        let player = device.msg(2).unwrap();
+        assert_eq!(player.string(2), Some("spotify:playlist:x"));
+        assert_eq!(player.string(3), Some("context://spotify:playlist:x"));
+        assert_eq!(player.string(24), Some(queue.revision.as_str()));
+        let options = player.msg(16).unwrap();
+        assert_eq!((options.varint(1), options.varint(2), options.varint(3)), (Some(1), Some(0), Some(1)));
+        assert_eq!(player.msg(7).unwrap().string(2), Some("u0"));
+
+        let next = player.all_bytes(20);
+        assert_eq!(next.len(), NEXT_CARRIED, "capped like Sonora");
+        let first = Fields::parse(next[0]).unwrap();
+        assert_eq!(first.string(1), Some("spotify:track:aaa"));
+        assert_eq!(first.string(2), Some("u1"));
+        assert_eq!(first.string(6), Some("queue"));
+        let meta: Vec<(String, String)> = first
+            .all_bytes(3)
+            .into_iter()
+            .filter_map(Fields::parse)
+            .map(|m| (m.string(1).unwrap().to_string(), m.string(2).unwrap().to_string()))
+            .collect();
+        assert!(meta.contains(&("is_queued".into(), "true".into())));
+        assert!(meta.contains(&("added_by".into(), "pal".into())));
+        assert!(meta.contains(&("context_uri".into(), "spotify:playlist:x".into())));
+        assert_eq!(Fields::parse(next[1]).unwrap().string(6), Some("context"));
+
+        let prev = player.all_bytes(19);
+        assert_eq!(prev.len(), PREV_CARRIED);
+        assert_eq!(Fields::parse(prev[0]).unwrap().string(1), Some("spotify:track:p10"), "the most recent are kept");
+
+        // a reorder is a new revision; the same queue keeps it
+        let mut moved = queue.clone();
+        moved.next.swap(0, 1);
+        assert_ne!(moved.sealed().revision, queue.revision);
+        assert_eq!(queue.clone().sealed().revision, queue.revision);
+
+        // the player moved on before the interface said so: no stale row for it
+        let ahead = Snapshot { track: Some("other".into()), ..snap };
+        let body = state_body(
+            &Identity { id: "dev", name: "M", session_id: "s", playback_id: "p" },
+            &Report { message_id: 2, active: true, last_sender: "", last_command: 0, started_at: 0 },
+            &ahead,
+            PLAYER_STATE_CHANGED,
+        );
+        let player = Fields::parse(&body).unwrap().msg(2).unwrap().msg(2).unwrap();
+        let track = player.msg(7).unwrap();
+        assert_eq!(track.string(1), Some("spotify:track:other"));
+        assert_eq!(track.string(2), Some(""));
     }
 
     #[test]

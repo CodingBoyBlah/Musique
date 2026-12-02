@@ -12,8 +12,8 @@ import { Tooltip } from "../ui/Tooltip";
 import { EASE_DRAWER, EASE_OUT } from "../../lib/motion";
 import { useQuery } from "@tanstack/react-query";
 import { getRemoteQueue } from "../../api/connect";
-import { useJamStore } from "../../store/jam.store";
-import { jamSkipTo, uriToId } from "../../lib/jam";
+import { useJamStore, useNativeHost } from "../../store/jam.store";
+import { jamSkipTo, queuedBy, uriToId } from "../../lib/jam";
 import type { JamMember } from "../../api/social";
 
 const WIDTH = 272;
@@ -303,6 +303,9 @@ export function QueuePanel() {
   const isRemote        = usePlayerStore((s) => s.isRemotePlayback);
   const remoteName      = usePlayerStore((s) => s.activeDevice?.name ?? "device");
   const inJam           = useJamStore((s) => !!s.session);
+  // a native host's jam queue is the app's own, edited as usual
+  const nativeHost      = useNativeHost();
+  const members         = useJamStore((s) => (nativeHost ? s.session?.members : undefined));
 
   const queue        = useQueueStore((s) => s.queue);
   const history      = useQueueStore((s) => s.history);
@@ -370,7 +373,7 @@ export function QueuePanel() {
             : <EmptyRow>Nothing playing</EmptyRow>}
 
           {/* next up */}
-          {inJam ? <JamQueue /> : isRemote ? <RemoteQueue deviceName={remoteName} /> : <>
+          {inJam && !nativeHost ? <JamQueue /> : isRemote ? <RemoteQueue deviceName={remoteName} /> : <>
           <SectionHead label="Next up" onClear={queue.length > 0 ? clearQueue : undefined} />
           {queue.length === 0 ? (
             <div className="t-caption" style={{ margin: "0 4px", padding: "16px 10px", borderRadius: 10, border: "1.5px dashed var(--color-glass-border)", background: "var(--color-glass)", display: "flex", alignItems: "center", gap: 9, fontSize: 12, color: "var(--color-text-dim)" }}>
@@ -412,6 +415,7 @@ export function QueuePanel() {
                       track={track}
                       reorderable
                       onRemove={() => removeAt(i)}
+                      addedBy={members?.find((m) => m.id === queuedBy(track)) ?? null}
                     />
                   </Reorder.Item>
                 ))}

@@ -112,6 +112,9 @@ pub fn probe() -> i32 {
     if std::env::args().any(|a| a == "--playlists") {
         return rt.block_on(probe_playlists());
     }
+    if std::env::args().any(|a| a == "--jam-host") {
+        return rt.block_on(probe_jam_host());
+    }
     if std::env::args().any(|a| a == "--jam") {
         return rt.block_on(probe_jam());
     }
@@ -852,6 +855,247 @@ async fn probe_jam() -> i32 {
     }
     drop(socket);
     if ended.is_ok() { 0 } else { 1 }
+}
+
+/// `--native-probe --jam-host`: hosting a Jam on the native device. Lists a
+/// probe device, and (only when nothing else plays on the account, so no one's
+/// music is touched) makes it active and paused with a fake song and three
+/// queued after it. Then, only when no Jam is running, starts a throwaway one
+/// on it, checks the Jam names the probe as its host device and the cluster
+/// echoes the published queue, and ends it.
+async fn probe_jam_host() -> i32 {
+    use futures_util::{SinkExt, StreamExt};
+    use reqwest::Method;
+    use crate::commands::social::{jam_from, native_social};
+    use proto::Fields;
+
+    let Some(app_data) = probe_app_data() else { return 12 };
+    let db_url = format!("sqlite:{}", app_data.join("spotify-client.db").display().to_string().replace('\\', "/"));
+    let Ok(pool) = sqlx::SqlitePool::connect(&db_url).await else { return 13 };
+    let auth_state = tokio::sync::RwLock::new(crate::auth::init_auth_state(&pool).await);
+    let bearer = match probe_bearer(&pool, &auth_state, &app_data).await {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[jam-host] no bearer: {e}");
+            return 3;
+        }
+    };
+    let t = bearer.token.as_str();
+    let (mut socket, connection) = match connect::dealer(t).await {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[jam-host] dealer: {e}");
+            return 4;
+        }
+    };
+    let id = connect::random_hex(40);
+    let (session, playback) = (connect::random_hex(32), connect::random_hex(32));
+    let who = connect::Identity { id: &id, name: "Musique (probe)", session_id: &session, playback_id: &playback };
+    let entry = |track: &str, uid: &str, provider: &str, by: Option<&str>| connect::QueueEntry {
+        id: track.into(),
+        uid: uid.into(),
+        provider: provider.into(),
+        added_by: by.map(str::to_string),
+    };
+    let queue = connect::Queue {
+        current: Some(entry("4uLU6hMCjMI75M1A2tKUQC", "musique-1", "context", None)),
+        next: vec![
+            entry("4cOdK2wGLETKBW3PvgPWqT", "musique-2", "queue", Some(bearer.username.as_str())),
+            entry("0OdUWJ0sBjDrqHygGUXeCF", "musique-3", "context", None),
+            entry("3n3Ppam7vgaVa1iaRUc9Lp", "musique-4", "context", None),
+        ],
+        ..Default::default()
+    }
+    .sealed();
+    let playing = connect::Snapshot {
+        track: Some("4uLU6hMCjMI75M1A2tKUQC".into()),
+        playing: false,
+        position_ms: 1000,
+        duration_ms: 213_000,
+        volume: 52428,
+        queue: Some(std::sync::Arc::new(queue.clone())),
+    };
+    let idle = connect::Snapshot { volume: 52428, ..Default::default() };
+    let mut message_id = 0;
+    let mut put = |active: bool, snap: &connect::Snapshot, reason: u64| {
+        message_id += 1;
+        let body = connect::state_body(
+            &who,
+            &connect::Report { message_id, active, last_sender: "", last_command: 0, started_at: if active { 1 } else { 0 } },
+            snap,
+            reason,
+        );
+        let (t, id, connection) = (t.to_string(), id.clone(), connection.clone());
+        async move {
+            spclient::request(
+                &t,
+                Method::PUT,
+                &format!("/connect-state/v1/devices/{id}"),
+                &[
+                    ("X-Spotify-Connection-Id", &connection),
+                    ("Content-Type", "application/x-protobuf"),
+                    ("Accept", "application/x-protobuf"),
+                ],
+                Some(body),
+            )
+            .await
+        }
+    };
+
+    let cluster = match put(false, &idle, 3).await {
+        Ok((s, c)) if s.is_success() => c,
+        other => {
+            eprintln!("[jam-host] device PUT failed: {:?}", other.map(|(s, _)| s));
+            return 4;
+        }
+    };
+    let busy = Fields::parse(&cluster).and_then(|c| {
+        let active = c.string(2).filter(|a| !a.is_empty())?.to_string();
+        let state = c.msg(3)?;
+        let playing = state.varint(12).unwrap_or(0) != 0 && state.varint(13).unwrap_or(0) == 0;
+        playing.then_some(active)
+    });
+    if let Some(active) = busy {
+        eprintln!("[jam-host] another device ({active}) is playing on the account; not taking playback over. Re-run when nothing plays.");
+        drop(socket);
+        return 0;
+    }
+    eprintln!("[jam-host] device listed; nothing playing elsewhere");
+
+    let current = native_social(t, &connection, Method::GET, &format!("/social-connect/v2/sessions/current?local_device_id={id}"), None).await;
+    match current {
+        Err(crate::errors::AppError::NotFound(_)) => eprintln!("[jam-host] current: 404, no jam (expected)"),
+        Ok(v) => {
+            eprintln!("[jam-host] already in a jam ({:?}); leaving it alone", jam_from(&v).map(|j| j.session_id));
+            drop(socket);
+            return 0;
+        }
+        Err(e) => {
+            eprintln!("[jam-host] current: {e}");
+            return 1;
+        }
+    }
+
+    // active and paused: nothing is heard anywhere
+    match put(true, &playing, 4).await {
+        Ok((s, _)) => eprintln!("[jam-host] active, paused, 3 queued: PUT {s} (revision {})", queue.revision),
+        Err(e) => {
+            eprintln!("[jam-host] state PUT failed: {e}");
+            return 4;
+        }
+    }
+
+    // dealer frames: jam pushes, and any command social-connect sends the host
+    async fn listen(socket: &mut connect::Socket, secs: u64) {
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while let Ok(Some(Ok(frame))) = tokio::time::timeout_at(until, socket.next()).await {
+            let text = match frame {
+                tokio_tungstenite::tungstenite::Message::Text(t) => t.to_string(),
+                tokio_tungstenite::tungstenite::Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
+                _ => continue,
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+            if let Some(update) = connect::jam_push(&v) {
+                eprintln!("[jam-host] push: reason {} host device {}", update["reason"], update["session"]["host_active_device_id"]);
+            } else if v["type"] == "request" {
+                let endpoint = v["payload"]["compressed"]
+                    .as_str()
+                    .and_then(|p| connect::decode_payload(&v, p))
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                    .map(|r| r["command"]["endpoint"].to_string());
+                eprintln!("[jam-host] command to the host: {} {endpoint:?}", v["message_ident"]);
+                let reply = serde_json::json!({ "type": "reply", "key": v["key"], "payload": { "success": true } });
+                let _ = socket.send(tokio_tungstenite::tungstenite::Message::Text(reply.to_string().into())).await;
+            }
+        }
+    }
+
+    let started = native_social(
+        t,
+        &connection,
+        Method::GET,
+        &format!("/social-connect/v2/sessions/current_or_new?activate=true&local_device_id={id}&type=REMOTE"),
+        None,
+    )
+    .await;
+    let jam = match started.map(|v| jam_from(&v)) {
+        Ok(Some(j)) => j,
+        other => {
+            eprintln!("[jam-host] current_or_new: {:?}", other.err());
+            let _ = put(false, &idle, 4).await;
+            return 1;
+        }
+    };
+    eprintln!(
+        "[jam-host] started {} (host {}, invite {}, host device is ours: {:?})",
+        jam.session_id,
+        jam.is_host,
+        jam.join_url.is_some(),
+        jam.host_device_id.as_deref().map(|d| d == id)
+    );
+    listen(&mut socket, 4).await;
+
+    let mut ok = jam.is_host;
+    match native_social(t, &connection, Method::GET, &format!("/social-connect/v2/sessions/current?local_device_id={id}"), None).await {
+        Ok(v) => {
+            let host = jam_from(&v).and_then(|j| j.host_device_id);
+            eprintln!("[jam-host] current: host_active_device_id is ours: {:?}", host.as_deref().map(|d| d == id));
+            ok &= host.as_deref() == Some(id.as_str());
+        }
+        Err(e) => {
+            eprintln!("[jam-host] current: {e}");
+            ok = false;
+        }
+    }
+    // the cluster, as the next state PUT answers it
+    match put(true, &playing, 4).await {
+        Ok((_, cluster)) => {
+            let c = Fields::parse(&cluster);
+            let active = c.as_ref().and_then(|c| c.string(2)).unwrap_or_default().to_string();
+            let state = c.as_ref().and_then(|c| c.msg(3));
+            let rows: Vec<String> = state
+                .as_ref()
+                .map(|s| {
+                    s.all_bytes(20)
+                        .into_iter()
+                        .filter_map(Fields::parse)
+                        .map(|t| {
+                            let by = t
+                                .all_bytes(3)
+                                .into_iter()
+                                .filter_map(Fields::parse)
+                                .find(|m| m.string(1) == Some("added_by"))
+                                .and_then(|m| m.string(2).map(str::to_string));
+                            format!("{} [{}{}]", t.string(1).unwrap_or_default(), t.string(6).unwrap_or_default(), by.map(|b| format!(" by {b}")).unwrap_or_default())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let revision = state.as_ref().and_then(|s| s.string(24)).unwrap_or_default().to_string();
+            let echoed: Vec<String> = queue.next.iter().map(|e| format!("spotify:track:{}", e.id)).collect();
+            let matches = rows.len() == echoed.len() && rows.iter().zip(&echoed).all(|(r, u)| r.starts_with(u.as_str()));
+            eprintln!("[jam-host] cluster: active device is ours: {}", active == id);
+            eprintln!("[jam-host] cluster: next_tracks {rows:?}");
+            eprintln!("[jam-host] cluster: queue_revision echoed: {} ; next_tracks echo our queue: {matches}", revision == queue.revision);
+            ok &= active == id && matches;
+        }
+        Err(e) => {
+            eprintln!("[jam-host] cluster PUT failed: {e}");
+            ok = false;
+        }
+    }
+
+    let ended = native_social(t, &connection, Method::DELETE, &format!("/social-connect/v3/sessions/{}", jam.session_id), None).await;
+    eprintln!("[jam-host] end: {:?}", ended.as_ref().map(|_| "ok"));
+    listen(&mut socket, 3).await;
+    match native_social(t, &connection, Method::GET, &format!("/social-connect/v2/sessions/current?local_device_id={id}"), None).await {
+        Err(crate::errors::AppError::NotFound(_)) => eprintln!("[jam-host] current after end: 404 (gone)"),
+        other => eprintln!("[jam-host] current after end: {:?}", other.map(|v| jam_from(&v).map(|j| j.session_id))),
+    }
+    // give playback up again before the device goes
+    let _ = put(false, &idle, 4).await;
+    drop(socket);
+    if ok && ended.is_ok() { 0 } else { 1 }
 }
 
 fn probe_app_data() -> Option<std::path::PathBuf> {

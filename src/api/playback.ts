@@ -118,6 +118,25 @@ export const jamHold           = (hold: boolean): Promise<void> => invoke("jam_h
 // native engine: the jam's song loaded paused, so the host's resume and seek act on it
 export const jamLoadPaused     = (id: string, positionMs: number): Promise<void> =>
   invoke("jam_load_paused", { id, positionMs: Math.max(0, Math.floor(positionMs)) });
+
+export interface NativeQueueEntry {
+  id: string;
+  uid: string;
+  provider: "context" | "queue";
+  // in a jam, the member id of whoever queued it
+  added_by: string | null;
+}
+export interface NativeQueue {
+  current: NativeQueueEntry | null;
+  prev: NativeQueueEntry[];
+  next: NativeQueueEntry[];
+  context_uri: string | null;
+  shuffle: boolean;
+  repeat: "none" | "one" | "all";
+}
+// native engine: what its connect device publishes as the queue (null: none of ours, a jam guest)
+// answers with the published queue_revision
+export const nativeConnectQueue = (queue: NativeQueue | null): Promise<string | null> => invoke("native_connect_queue", { queue });
 export const pausePlayback   = (): Promise<void> => {
   ++playbackRequest;
   return invoke("pause_playback");

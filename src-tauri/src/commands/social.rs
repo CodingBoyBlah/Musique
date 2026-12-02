@@ -430,14 +430,9 @@ pub async fn get_jam(app: AppHandle) -> Result<Option<JamSession>, AppError> {
 /// start a jam hosted on this device (or return the one already running)
 #[tauri::command]
 pub async fn start_jam(app: AppHandle) -> Result<JamSession, AppError> {
-    // a host's device publishes the jam's queue in its connect state, which
-    // the native device doesn't do yet; joining works, since a guest only
-    // follows what social-connect sends it
-    if native_engine(&app).await {
-        return Err(AppError::InvalidInput(
-            "Starting a Jam needs the librespot player for now. You can still join a friend's Jam with the Native player.".into(),
-        ));
-    }
+    // on the native engine the jam reads its queue from this device's
+    // connect state (prev/next_tracks, published from the app's queue), and
+    // guests' edits come back to it as connect commands
     let device = local_device(&app).await?;
     let v = social_connect(
         &app,

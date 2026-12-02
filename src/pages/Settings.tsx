@@ -28,7 +28,7 @@ import {
   resumeOrPlay,
 } from "../api/playback";
 import { playheadMs } from "../lib/playClock";
-import { jamRole } from "../store/jam.store";
+import { jamRole, nativeHost } from "../store/jam.store";
 import { usePlaybackBackend } from "../hooks/usePlaybackBackend";
 import { toast } from "../store/toast.store";
 import { errMsg } from "../lib/err";
@@ -1081,6 +1081,12 @@ function PlaybackCard() {
   };
 
   const changeBackend = (mode: PlaybackBackend) => {
+    // a jam hosted on the native engine lives in its queue and its device;
+    // another player can't carry it on
+    if (nativeHost() && mode !== backend?.active) {
+      toast("End your Jam before switching players");
+      return;
+    }
     if (mode === "soloist" && soloist && !soloist.has_key) {
       // nothing to start it with yet: ask for the key first, and only switch
       // once it is in

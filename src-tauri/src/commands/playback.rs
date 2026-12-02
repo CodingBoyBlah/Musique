@@ -1,6 +1,6 @@
 use std::sync::atomic::Ordering;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
@@ -2731,6 +2731,53 @@ pub async fn jam_load_paused(app: AppHandle, id: String, position_ms: u32) -> Re
         return Ok(());
     }
     crate::native::player::load(&app, &id, position_ms, true).await
+}
+
+/// the interface's queue, as the native engine's Connect device publishes it
+#[derive(Debug, Deserialize)]
+pub struct NativeQueue {
+    #[serde(default)]
+    current:     Option<crate::native::connect::QueueEntry>,
+    #[serde(default)]
+    prev:        Vec<crate::native::connect::QueueEntry>,
+    #[serde(default)]
+    next:        Vec<crate::native::connect::QueueEntry>,
+    #[serde(default)]
+    context_uri: Option<String>,
+    #[serde(default)]
+    shuffle:     bool,
+    /// "none" | "all" | "one", as the queue store has it
+    #[serde(default)]
+    repeat:      String,
+}
+
+/// native engine: the queue changed, so its Connect device republishes it (a
+/// hosted jam's guests see it there). `None` while a jam guest, whose queue
+/// is the jam's. nothing to do on any other player
+#[tauri::command]
+pub async fn native_connect_queue(app: AppHandle, queue: Option<NativeQueue>) -> Result<Option<String>, AppError> {
+    if !uses_native(&app).await {
+        return Ok(None);
+    }
+    // Liked Songs' real uri names the account; unknown, the song stands alone
+    let context_uri = match queue.as_ref().and_then(|q| q.context_uri.as_deref()) {
+        Some("spotify:collection:tracks") => crate::native::token::bearer(&app)
+            .await
+            .ok()
+            .filter(|b| !b.username.is_empty())
+            .map(|b| format!("spotify:user:{}:collection", b.username)),
+        other => other.filter(|c| c.starts_with("spotify:")).map(str::to_string),
+    };
+    Ok(crate::native::connect::set_queue(queue.map(|q| crate::native::connect::Queue {
+        current: q.current,
+        prev: q.prev,
+        next: q.next,
+        context_uri,
+        shuffle: q.shuffle,
+        repeat_context: q.repeat == "all",
+        repeat_track: q.repeat == "one",
+        revision: String::new(),
+    })))
 }
 
 /// a jam guest's pause is theirs alone (hold = true); resuming rejoins the

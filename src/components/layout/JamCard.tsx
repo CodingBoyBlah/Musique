@@ -75,10 +75,9 @@ export function JamCard() {
   const jam = useJamStore((s) => s.session);
   const { data: backend } = usePlaybackBackend();
   // jams stream through a spotify connect player: librespot's spirc, or the
-  // native engine's device (join only for now). neither youtube nor soloist,
-  // a separate program, can carry one
-  const native = backend?.active === "native";
-  const spotifyAudio = !backend || backend.active === "spotify" || native;
+  // native engine's device. neither youtube nor soloist, a separate program,
+  // can carry one
+  const spotifyAudio = !backend || backend.active === "spotify" || backend.active === "native";
 
   const [busy, setBusy] = useState(false);
   const [joining, setJoining] = useState(false);
@@ -243,11 +242,9 @@ export function JamCard() {
           <Users size={15} />
         </span>
         <div style={{ minWidth: 0 }}>
-          <div style={{ fontSize: 13, fontWeight: 700, color: "var(--color-text-hi)" }}>{native ? "Join a Jam" : "Start a Jam"}</div>
+          <div style={{ fontSize: 13, fontWeight: 700, color: "var(--color-text-hi)" }}>Start a Jam</div>
           <div className="t-caption" style={{ fontSize: 11.5, color: "var(--color-text-dim)" }}>
-            {native
-              ? "Listen along with a friend and add songs. Starting a Jam needs the librespot player for now."
-              : spotifyAudio
+            {spotifyAudio
               ? "Listen together, everyone adds to the queue"
               : "Jams play through the built-in Spotify player. Switch the audio source to Spotify in Settings."}
           </div>
@@ -303,7 +300,7 @@ export function JamCard() {
               transition={{ duration: 0.16, ease: EASE_OUT }}
               style={{ display: "flex", gap: 6 }}
             >
-              {!native && <motion.button
+              <motion.button
                 type="button"
                 className="btn-primary"
                 disabled={busy}
@@ -324,8 +321,8 @@ export function JamCard() {
                 style={{ flex: 1, height: 30, fontSize: 12.5 }}
               >
                 {busy ? "Starting..." : "Start"}
-              </motion.button>}
-              <button type="button" className={native ? "btn-primary" : "btn-pill"} onClick={() => setJoining(true)} style={{ height: 30, fontSize: 12.5, flex: native ? 1 : undefined }}>
+              </motion.button>
+              <button type="button" className="btn-pill" onClick={() => setJoining(true)} style={{ height: 30, fontSize: 12.5 }}>
                 Join with link
               </button>
             </motion.div>

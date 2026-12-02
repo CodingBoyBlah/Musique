@@ -2,7 +2,8 @@ import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getTracksMetadata } from "../api/internal";
 import { playTrack, resumeOrPlay, setVolume } from "../api/playback";
-import { nativeJamCommand, type NativeJamMsg } from "../lib/jam";
+import { followNativeQueue, nativeHostEnqueue, nativeJamCommand, nativeSetQueue, type NativeJamMsg } from "../lib/jam";
+import { nativeHost } from "../store/jam.store";
 import { usePlayerStore } from "../store/player.store";
 import { useQueueStore } from "../store/queue.store";
 import { transportNext, transportPrev } from "./usePlayerControls";
@@ -10,7 +11,9 @@ import { transportNext, transportPrev } from "./usePlayerControls";
 /* What another Spotify app asked the native engine's Connect device to do.
    Pause, resume and seek are carried out in Rust; anything that changes what
    plays arrives here, because the interface owns the queue. In a Jam the
-   commands come from social-connect and lib/jam.ts keeps the Jam's queue. */
+   commands come from social-connect: a guest's lib/jam.ts keeps the Jam's
+   queue; a host's are guests' edits to the app's own, which the device
+   publishes back. */
 type NativeConnect = NativeJamMsg | { action: "volume"; level: number };
 
 async function startFromRemote(trackId: string, queue: string[], contextUri: string | null, positionMs: number, paused: boolean) {
@@ -43,15 +46,16 @@ async function handle(msg: NativeConnect) {
       break;
     case "queue": {
       const [track] = await getTracksMetadata([msg.track_id]);
-      if (track) useQueueStore.getState().enqueue(track);
+      if (!track) break;
+      // a guest's add to the jam hosted here keeps who added it
+      if (nativeHost()) nativeHostEnqueue(track, msg.queued_by ?? null);
+      else useQueueStore.getState().enqueue(track);
       break;
     }
-    case "set_queue": {
-      // what comes next, replaced whole by the other app
-      const tracks = msg.tracks.length ? await getTracksMetadata(msg.tracks.slice(0, 100).map((t) => t.id)) : [];
-      useQueueStore.getState().setQueue(tracks);
+    case "set_queue":
+      // what comes next, as the other app edited the published part of it
+      await nativeSetQueue(msg.tracks, msg.queue_revision);
       break;
-    }
     case "skip_to": {
       const q = useQueueStore.getState();
       const at = q.queue.findIndex((t) => t.id === msg.track_id);
@@ -83,6 +87,9 @@ async function handle(msg: NativeConnect) {
 
 /** Follow the native engine's Spotify Connect device (see `src-tauri/src/native/connect.rs`). */
 export function useNativeConnect() {
+  // the device publishes the app's queue (only while the native engine plays)
+  useEffect(() => followNativeQueue(), []);
+
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     let gone = false;

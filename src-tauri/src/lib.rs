@@ -1378,6 +1378,7 @@ pub fn run() {
             commands::playback::connect_set_repeat,
             commands::playback::jam_hold,
             commands::playback::jam_load_paused,
+            commands::playback::native_connect_queue,
             commands::home_feed::get_home_feed,
             commands::artist_extras::get_artist_extras,
             commands::artist_extras::get_artist_overview,
