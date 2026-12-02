@@ -69,7 +69,7 @@ rodio = "0.21"
 # HE-AAC v1/v2 (SBR+PS) decoding for Apple Music's 32:ctrp64 flavor alongside
 # Symphonia's built-in AAC-LC decoder and MP4 probe already pulled in via rodio.
 rusty_aac = "2.1"
-symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4"] }
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "ogg", "vorbis"] }
 cpal = "0.16"
 # Discord Rich Presence - connects to the local Discord IPC socket. Pure Rust,
 # cross-platform, no system deps. All calls degrade silently if Discord is closed.
@@ -90,7 +90,9 @@ librespot-connect = { version = "0.8", default-features = false, features = ["ru
 #  - tokio-tungstenite: the WebSocket client for its control API
 #  - zip / tar: taking only the executable out of Spotify's archive
 #  - sysinfo: stopping a copy an earlier run left behind
-tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake"] }
+# rustls-tls-webpki-roots: the native engine's Connect device talks to Spotify's
+# dealer over wss (already compiled in through librespot-core, now declared).
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
 tar = { version = "0.4", default-features = false }
 sysinfo = { version = "0.36", default-features = false, features = ["system"] }
@@ -109,6 +111,11 @@ rand09 = { package = "rand", version = "0.9", default-features = false, features
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 ring = "0.17"
+# The native Spotify engine (src/native): Spotify's access-point handshake (Shannon
+# stream cipher, Diffie-Hellman over a fixed group) for audio keys, without
+# librespot. Both are already in the tree through librespot-core, same versions.
+shannon = "0.2"
+num-bigint = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.7"

@@ -11,6 +11,7 @@ import {
 } from "../../lib/icons";
 import { isTopKeyLayer, popKeyLayer, pushKeyLayer } from "../../lib/keyLayers";
 import type { LoginLinks } from "../../api/auth";
+import { getPlaybackBackend, setPlaybackBackend } from "../../api/playback";
 import { useAuth } from "../../hooks/useAuth";
 import { MusiqueLogo } from "./MusiqueLogo";
 import "./SignInPrompt.css";
@@ -24,15 +25,23 @@ const LOGIN_TABS = [
   },
 ] as const;
 
+/* The native engine signs in once, as Spotify's desktop app: one link. */
+const NATIVE_TAB = [
+  { key: "desktop", label: "Spotify for Desktop", description: "Your account and playback" },
+] as const;
+
 function LoginLinksPanel({
   links,
   preparing,
   prepare,
+  single,
 }: {
   links: LoginLinks | null;
   preparing: boolean;
   prepare: () => void;
+  single: boolean;
 }) {
+  const tabs = single ? NATIVE_TAB : LOGIN_TABS;
   const [copied, setCopied] = useState<string | null>(null);
   const [manual, setManual] = useState(false);
   const [message, setMessage] = useState("");
@@ -73,11 +82,11 @@ function LoginLinksPanel({
   return (
     <>
       <div className="sign-in-dropdown-heading">
-        <h3>Choose a sign-in link</h3>
-        <p>Use the same Spotify account in both tabs.</p>
+        <h3>{single ? "Your sign-in link" : "Choose a sign-in link"}</h3>
+        <p>{single ? "Open it in the browser you use for Spotify." : "Use the same Spotify account in both tabs."}</p>
       </div>
       <div className="sign-in-dropdown-links">
-        {LOGIN_TABS.map(({ key, label, description }) => (
+        {tabs.map(({ key, label, description }) => (
           <div className="sign-in-dropdown-link" key={key}>
             <div className="sign-in-dropdown-row">
               <button
@@ -128,7 +137,7 @@ function LoginLinksPanel({
         ))}
       </div>
       <div className="sign-in-dropdown-footer">
-        {links ? (
+        {links && single ? null : links ? (
           <button
             type="button"
             className="sign-in-copy-both"
@@ -177,6 +186,23 @@ export function SignInPrompt({
   description: string;
 }) {
   const { login, loginApple, cancelAppleLogin, loggingIn, loginLinks, generation } = useAuth();
+  /* The native engine (Sonora-style, no librespot) signs in with one tab. It
+     is the player choice, so picking it here is the same as in Settings. */
+  const [native, setNative] = useState(false);
+  const [engineBusy, setEngineBusy] = useState(false);
+  useEffect(() => {
+    getPlaybackBackend()
+      .then((b) => setNative(b.active === "native"))
+      .catch(() => {});
+  }, []);
+  const toggleNative = () => {
+    const next = !native;
+    setEngineBusy(true);
+    setPlaybackBackend(next ? "native" : "spotify")
+      .then(() => setNative(next))
+      .catch(() => {})
+      .finally(() => setEngineBusy(false));
+  };
   // which button started the sign-in that is waiting, so only that one says so
   const [pending, setPending] = useState<"spotify" | "apple">("spotify");
   const waitingSpotify = loggingIn && pending === "spotify";
@@ -302,6 +328,7 @@ export function SignInPrompt({
                 >
                   <LoginLinksPanel
                     key={`${generation}:${loginLinks ? "ready" : "waiting"}`}
+                    single={native || (!!loginLinks && loginLinks.ncspot === loginLinks.desktop)}
                     links={loginLinks}
                     preparing={waitingSpotify}
                     prepare={() => {
@@ -349,8 +376,12 @@ export function SignInPrompt({
             <p>
               {waitingApple
                 ? "An Apple Music subscription is required."
+                : loggingIn && native
+                ? "Approve Spotify for Desktop to continue."
                 : loggingIn
                 ? "Approve ncspot, then Spotify desktop, to continue."
+                : native
+                ? "One sign-in tab opens. Nothing to set up. Playback needs Premium."
                 : "Two sign-in steps will open in order. Premium is not required."}
             </p>
             <button
@@ -368,6 +399,20 @@ export function SignInPrompt({
             </button>
           </div>
         </div>
+        <button
+          type="button"
+          className="sign-in-engine"
+          role="switch"
+          aria-checked={native}
+          disabled={loggingIn || engineBusy}
+          onClick={toggleNative}
+          title="Sonora-style Spotify: one sign-in tab, no librespot. You can change it later in Settings, Playback."
+        >
+          <span className="sign-in-engine-track" aria-hidden="true">
+            <span className="sign-in-engine-thumb" />
+          </span>
+          One-tab sign-in <span className="sign-in-engine-note">Native engine, beta</span>
+        </button>
         {helpOpen && (
           <section
             id={helpId}
@@ -375,7 +420,7 @@ export function SignInPrompt({
             aria-labelledby={`${helpId}-title`}
           >
             <div className="sign-in-help-heading">
-              <h3 id={`${helpId}-title`}>Two tabs, one Spotify account</h3>
+              <h3 id={`${helpId}-title`}>{native ? "One tab, nothing to set up" : "Two tabs, one Spotify account"}</h3>
               <button
                 type="button"
                 className="sign-in-help-close"
@@ -396,15 +441,26 @@ export function SignInPrompt({
                   account works too.
                 </p>
               </li>
-              <li>
-                <strong>Approve both tabs</strong>
-                <p>
-                  Click "Log in with Spotify" and approve{" "}
-                  <span className="sign-in-app-name">ncspot</span>. The{" "}
-                  <span className="sign-in-app-name">Spotify desktop</span> tab
-                  opens next. Use the same account for both.
-                </p>
-              </li>
+              {native ? (
+                <li>
+                  <strong>Approve one tab</strong>
+                  <p>
+                    Click "Log in with Spotify" and approve{" "}
+                    <span className="sign-in-app-name">Spotify for Desktop</span>.
+                    That one tab signs you in for everything.
+                  </p>
+                </li>
+              ) : (
+                <li>
+                  <strong>Approve both tabs</strong>
+                  <p>
+                    Click "Log in with Spotify" and approve{" "}
+                    <span className="sign-in-app-name">ncspot</span>. The{" "}
+                    <span className="sign-in-app-name">Spotify desktop</span> tab
+                    opens next. Use the same account for both.
+                  </p>
+                </li>
+              )}
               <li>
                 <strong>Missing a tab?</strong>
                 <p>

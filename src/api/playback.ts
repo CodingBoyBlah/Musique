@@ -174,8 +174,9 @@ export const setAudioQuality = (quality: AudioQuality): Promise<void> =>
 // `active` is both the backend in use and the selected value - there's no
 // separate stored preference to disagree with it.
 
-// "apple" is reported (never chosen) while an Apple Music account is signed in
-export type PlaybackBackend = "spotify" | "soloist" | "youtube" | "apple";
+// "apple" is reported (never chosen) while an Apple Music account is signed in.
+// "native" is the native Spotify engine: Sonora-style, no librespot.
+export type PlaybackBackend = "spotify" | "native" | "soloist" | "youtube" | "apple";
 
 export interface BackendState {
   active:            PlaybackBackend;
@@ -184,7 +185,27 @@ export interface BackendState {
   spotify_available: boolean;
   /** Whether Spotify publishes Soloist for this computer. */
   soloist_supported: boolean;
+  /** The account came in through the native (one-tab) sign-in. */
+  native_grant:      boolean;
+  /** The native engine can play without signing in again. */
+  native_ready:      boolean;
 }
+
+/** "Show as a Spotify Connect device". */
+export interface ConnectDeviceState {
+  /** What the listener chose; the native engine follows it. */
+  enabled: boolean;
+  /** Whether this computer is listed right now. */
+  shown:   boolean;
+  /** Why the switch can't be used under the current player, if it can't. */
+  locked:  "soloist" | "librespot" | "unavailable" | null;
+}
+
+export const getConnectDevice = (): Promise<ConnectDeviceState> =>
+  invoke("get_connect_device");
+
+export const setConnectDevice = (enabled: boolean): Promise<ConnectDeviceState> =>
+  invoke("set_connect_device", { enabled });
 
 export const getPlaybackBackend = (): Promise<BackendState> =>
   invoke("get_playback_backend");

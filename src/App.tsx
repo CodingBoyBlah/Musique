@@ -94,6 +94,7 @@ import { lastfmNowPlaying, lastfmScrobble } from "./api/lastfm";
 import { isEpisodeId } from "./utils/episode";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useJamSync } from "./hooks/useJamSync";
+import { useNativeConnect } from "./hooks/useNativeConnect";
 import { jamRole } from "./store/jam.store";
 import { cleanupAsyncListeners } from "./lib/asyncListeners";
 import { isApple } from "./hooks/useProvider";
@@ -109,6 +110,8 @@ function AppInit() {
 
   // spotify jam: session + the connect state spotify drives it with
   useJamSync(isLoggedIn);
+  // the native engine's Spotify Connect device: transfers, skips, queue from other apps
+  useNativeConnect();
   useOwnKeysNudge(isLoggedIn);
 
   // podcasts play at the chosen speed, music always at 1x. re-applied on every

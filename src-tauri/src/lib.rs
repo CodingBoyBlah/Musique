@@ -11,6 +11,7 @@ mod auth;
 mod commands;
 mod diagnostics;
 pub use diagnostics::sync_probe;
+pub use native::probe as native_probe;
 pub use lyrics::sync_probe::apple_sync_probe;
 pub use widevine::{probe as widevine_probe, serve_host as widevine_host, HOST_ARG as WIDEVINE_HOST_ARG};
 
@@ -806,6 +807,7 @@ mod errors;
 mod http;
 mod internal;
 mod lastfm;
+mod native;
 mod library;
 mod lyrics;
 mod media_controls;
@@ -1165,6 +1167,8 @@ pub fn run() {
                     tokens.await.unwrap_or(None),
                 )
                 .await;
+                // a native sign-in's Web API calls are answered from spclient
+                native::init(&pool).await;
                 handle.manage(state::AppState {
                     db: pool,
                     auth: Arc::new(RwLock::new(auth_state)),
@@ -1183,6 +1187,11 @@ pub fn run() {
             // Soloist is a separate program; one the listener turned on is
             // started with the app so it is signed in by the first play
             tauri::async_runtime::spawn(commands::soloist::start_if_enabled(app.handle().clone()));
+            // the native engine's Connect device, when it is the player and wanted
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move { native::connect::apply(&handle).await });
+            }
 
             if std::env::var_os("MUSIQUE_ENGINE_PROBE").is_some() {
                 let probe = app.handle().clone();
@@ -1404,6 +1413,8 @@ pub fn run() {
             commands::playback::preload_track,
             commands::playback::get_playback_backend,
             commands::playback::set_playback_backend,
+            commands::playback::get_connect_device,
+            commands::playback::set_connect_device,
             commands::playback::get_equalizer,
             commands::playback::set_equalizer,
             commands::playback::get_volume_curve,

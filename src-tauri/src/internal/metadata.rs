@@ -64,9 +64,40 @@ pub async fn fetch_batch(
         return Ok(out);
     }
 
-    let session = spclient::session(app).await;
+    // the native engine keeps librespot off: same request, its own bearer
+    let native = crate::native::chosen(&pool).await;
+    let session = if native {
+        Err(AppError::Playback("native engine".into()))
+    } else {
+        spclient::session(app).await
+    };
     for chunk in misses.chunks(CHUNK) {
         let live = match &session {
+            _ if native => {
+                let req = BatchedEntityRequest {
+                    entity_request: chunk
+                        .iter()
+                        .map(|uri| EntityRequest {
+                            entity_uri: uri.clone(),
+                            query: vec![ExtensionQuery {
+                                extension_kind: EnumOrUnknown::new(kind),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                match protobuf::Message::write_to_bytes(&req) {
+                    Ok(body) => spclient::post_raw_protobuf(app, "/extended-metadata/v0/extended-metadata", &body)
+                        .await
+                        .and_then(|bytes| {
+                            <librespot_protocol::extended_metadata::BatchedExtensionResponse as protobuf::Message>::parse_from_bytes(&bytes)
+                                .map_err(|e| AppError::Network(format!("extended metadata: {e}")))
+                        }),
+                    Err(e) => Err(AppError::Network(format!("extended metadata: {e}"))),
+                }
+            }
             Ok(s) => {
                 let req = BatchedEntityRequest {
                     entity_request: chunk

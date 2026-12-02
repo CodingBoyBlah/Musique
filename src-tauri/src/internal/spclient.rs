@@ -46,6 +46,27 @@ pub async fn session(app: &AppHandle) -> Result<Session, AppError> {
         .ok_or_else(|| AppError::Playback("spotify session unavailable".into()))
 }
 
+/// The native engine's bearer, when it is the chosen player: librespot stays
+/// off then, and these helpers talk to spclient with the bearer instead.
+async fn native_bearer(app: &AppHandle) -> Option<Result<crate::native::token::Bearer, AppError>> {
+    let pool = app.try_state::<AppState>()?.db.clone();
+    if !crate::native::chosen(&pool).await {
+        return None;
+    }
+    Some(crate::native::token::bearer(app).await)
+}
+
+async fn native_request(
+    bearer: &crate::native::token::Bearer,
+    method: Method,
+    endpoint: &str,
+    headers: &[(&str, &str)],
+    body: Option<Vec<u8>>,
+) -> Result<bytes::Bytes, AppError> {
+    let path = if endpoint.starts_with('/') { endpoint.to_string() } else { format!("/{endpoint}") };
+    crate::native::spclient::fetch(&bearer.token, method, &path, headers, body).await
+}
+
 /// GET an spclient endpoint that speaks json
 pub async fn get_json_value(app: &AppHandle, endpoint: &str) -> Result<serde_json::Value, AppError> {
     let bytes = get_json_bytes(app, endpoint).await?;
@@ -53,6 +74,9 @@ pub async fn get_json_value(app: &AppHandle, endpoint: &str) -> Result<serde_jso
 }
 
 pub async fn get_json_bytes(app: &AppHandle, endpoint: &str) -> Result<bytes::Bytes, AppError> {
+    if let Some(bearer) = native_bearer(app).await {
+        return native_request(&bearer?, Method::GET, endpoint, &[("Accept", "application/json")], None).await;
+    }
     let s = session(app).await?;
     s.spclient()
         .request_as_json(&Method::GET, endpoint, None, None)
@@ -67,6 +91,19 @@ pub async fn send_json(
     endpoint: &str,
     body: Option<&serde_json::Value>,
 ) -> Result<serde_json::Value, AppError> {
+    if let Some(bearer) = native_bearer(app).await {
+        let raw = body.map(|b| b.to_string().into_bytes());
+        let headers: &[(&str, &str)] = if raw.is_some() {
+            &[("Accept", "application/json"), ("Content-Type", "application/json")]
+        } else {
+            &[("Accept", "application/json")]
+        };
+        let bytes = native_request(&bearer?, method, endpoint, headers, raw).await?;
+        if bytes.is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        return serde_json::from_slice(&bytes).map_err(|e| AppError::Network(format!("decode {endpoint}: {e}")));
+    }
     let s = session(app).await?;
     let body = body.map(|b| b.to_string());
     let mut headers = HeaderMap::new();
@@ -86,6 +123,16 @@ pub async fn send_json(
 
 /// POST pre-encoded protobuf bytes (for messages we hand-encode via `wire`)
 pub async fn post_raw_protobuf(app: &AppHandle, endpoint: &str, body: &[u8]) -> Result<bytes::Bytes, AppError> {
+    if let Some(bearer) = native_bearer(app).await {
+        return native_request(
+            &bearer?,
+            Method::POST,
+            endpoint,
+            &[("Content-Type", "application/x-protobuf"), ("Accept", "application/x-protobuf")],
+            Some(body.to_vec()),
+        )
+        .await;
+    }
     let s = session(app).await?;
     let mut headers = HeaderMap::new();
     headers.insert(reqwest::header::CONTENT_TYPE, "application/x-protobuf".parse().unwrap());
@@ -98,6 +145,13 @@ pub async fn post_raw_protobuf(app: &AppHandle, endpoint: &str, body: &[u8]) -> 
 
 /// the signed-in user's canonical spotify username (what spclient paths want)
 pub async fn username(app: &AppHandle) -> Result<String, AppError> {
+    if let Some(bearer) = native_bearer(app).await {
+        let bearer = bearer?;
+        if !bearer.username.is_empty() {
+            return Ok(bearer.username);
+        }
+        return crate::native::webapi::username(&bearer.token).await;
+    }
     Ok(session(app).await?.username())
 }
 
@@ -120,6 +174,10 @@ pub async fn account_username(app: &AppHandle) -> Result<String, AppError> {
 /// a first-party bearer token (login5) plus the matching client-token. this is
 /// the pair the official client sends to api-partner / pathfinder
 pub async fn first_party_tokens(app: &AppHandle) -> Result<(String, String), AppError> {
+    if let Some(bearer) = native_bearer(app).await {
+        // first-party already; pathfinder takes it without a client-token
+        return Ok((bearer?.token, String::new()));
+    }
     let s = session(app).await?;
     let token = s.login5().auth_token().await.map_err(map_err)?;
     let client_token = s.spclient().client_token().await.map_err(map_err)?;
