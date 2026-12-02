@@ -43,15 +43,38 @@ fn jam_payload(payload: &PayloadValue) -> Value {
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
         return Value::Null;
     };
+    jam_update(&v)
+}
+
+/// social-connect's `SessionUpdateReason`, for pushes that send the number
+const JAM_REASONS: &[&str] = &[
+    "UNKNOWN_UPDATE_TYPE",
+    "NEW_SESSION",
+    "USER_JOINED",
+    "USER_LEFT",
+    "SESSION_DELETED",
+    "YOU_LEFT",
+    "YOU_WERE_KICKED",
+    "YOU_JOINED",
+    "PARTICIPANT_PROMOTED_TO_HOST",
+    "DISCOVERABILITY_CHANGED",
+    "USER_KICKED",
+];
+
+/// a decoded `session_update` push as the `social:jam-updated` event carries
+/// it. shared with the native engine, whose dealer hands over the object itself
+pub(crate) fn jam_update(v: &Value) -> Value {
     let session = v
         .get("session")
         .and_then(crate::commands::social::jam_from)
         .map(|s| serde_json::to_value(s).unwrap_or(Value::Null))
         .unwrap_or(Value::Null);
-    json!({
-        "reason": v.get("reason").and_then(|r| r.as_str()).unwrap_or("UNKNOWN_UPDATE_TYPE"),
-        "session": session,
-    })
+    let reason = match v.get("reason") {
+        Some(Value::String(r)) => r.as_str(),
+        Some(Value::Number(n)) => n.as_u64().and_then(|n| JAM_REASONS.get(n as usize)).copied().unwrap_or(JAM_REASONS[0]),
+        _ => JAM_REASONS[0],
+    };
+    json!({ "reason": reason, "session": session })
 }
 
 pub fn spawn(app: AppHandle, session: Session) -> tauri::async_runtime::JoinHandle<()> {
@@ -86,4 +109,28 @@ pub fn spawn(app: AppHandle, session: Session) -> tauri::async_runtime::JoinHand
             let _ = app.emit(event, payload);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jam_updates() {
+        let v: Value = serde_json::from_str(
+            r#"{"reason": "USER_JOINED", "session": {"sessionId": "s1", "sessionOwnerId": "h",
+                "sessionMembers": [{"id": "h", "displayName": "Host"}, {"id": "me", "isCurrentUser": true}]}}"#,
+        )
+        .unwrap();
+        let u = jam_update(&v);
+        assert_eq!(u["reason"], "USER_JOINED");
+        assert_eq!(u["session"]["session_id"], "s1");
+        assert_eq!(u["session"]["members"][0]["is_host"], true);
+
+        // the enum's number, and an ended jam with no session left
+        let u = jam_update(&serde_json::json!({ "reason": 4 }));
+        assert_eq!(u["reason"], "SESSION_DELETED");
+        assert!(u["session"].is_null());
+        assert_eq!(jam_update(&serde_json::json!({}))["reason"], "UNKNOWN_UPDATE_TYPE");
+    }
 }

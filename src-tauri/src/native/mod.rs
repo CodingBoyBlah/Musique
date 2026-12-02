@@ -112,6 +112,9 @@ pub fn probe() -> i32 {
     if std::env::args().any(|a| a == "--playlists") {
         return rt.block_on(probe_playlists());
     }
+    if std::env::args().any(|a| a == "--jam") {
+        return rt.block_on(probe_jam());
+    }
     rt.block_on(probe_engine(track))
 }
 
@@ -700,6 +703,155 @@ async fn probe_playlists() -> i32 {
     let _ = step!("unfollow again", webapi::write(t, &Method::DELETE, &format!("{API}/playlists/{id}/followers"), None));
     eprintln!("[playlists] {failed} failed");
     if failed == 0 { 0 } else { 1 }
+}
+
+/// `--native-probe --jam`: social-connect on the native bearer. Lists a probe
+/// Connect device, reads the current Jam, then (only when there is none, so a
+/// real one is never touched) starts a throwaway Jam on the probe device,
+/// listens for its dealer pushes and ends it.
+async fn probe_jam() -> i32 {
+    use futures_util::StreamExt;
+    use reqwest::Method;
+    use crate::commands::social::{jam_from, native_social};
+
+    let Some(app_data) = probe_app_data() else { return 12 };
+    let db_url = format!("sqlite:{}", app_data.join("spotify-client.db").display().to_string().replace('\\', "/"));
+    let Ok(pool) = sqlx::SqlitePool::connect(&db_url).await else { return 13 };
+    let auth_state = tokio::sync::RwLock::new(crate::auth::init_auth_state(&pool).await);
+    let bearer = match probe_bearer(&pool, &auth_state, &app_data).await {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[jam-probe] no bearer: {e}");
+            return 3;
+        }
+    };
+    let t = bearer.token.as_str();
+    let (mut socket, connection) = match connect::dealer(t).await {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[jam-probe] dealer: {e}");
+            return 4;
+        }
+    };
+    let id = connect::random_hex(40);
+    let (session, playback) = (connect::random_hex(32), connect::random_hex(32));
+    let body = connect::state_body(
+        &connect::Identity { id: &id, name: "Musique (probe)", session_id: &session, playback_id: &playback },
+        &connect::Report { message_id: 1, active: false, last_sender: "", last_command: 0, started_at: 0 },
+        &connect::Snapshot { volume: 52428, ..Default::default() },
+        3,
+    );
+    let put = spclient::request(
+        t,
+        Method::PUT,
+        &format!("/connect-state/v1/devices/{id}"),
+        &[
+            ("X-Spotify-Connection-Id", &connection),
+            ("Content-Type", "application/x-protobuf"),
+            ("Accept", "application/x-protobuf"),
+        ],
+        Some(body),
+    )
+    .await;
+    match &put {
+        Ok((s, _)) => eprintln!("[jam-probe] device listed: PUT {s}"),
+        Err(e) => {
+            eprintln!("[jam-probe] device PUT failed: {e}");
+            return 4;
+        }
+    }
+
+    // dealer frames for a while: jam pushes, and any player command
+    async fn listen(socket: &mut connect::Socket, secs: u64) {
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while let Ok(Some(Ok(frame))) = tokio::time::timeout_at(until, socket.next()).await {
+            let text = match frame {
+                tokio_tungstenite::tungstenite::Message::Text(t) => t.to_string(),
+                tokio_tungstenite::tungstenite::Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
+                _ => continue,
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+            if let Some(update) = connect::jam_push(&v) {
+                let raw = &v["payloads"][0];
+                let kind = if raw.is_object() { "object" } else if raw.is_string() { "string" } else { "other" };
+                eprintln!(
+                    "[jam-probe] push {} (payload {kind}): reason {} session {}",
+                    v["uri"], update["reason"], update["session"]["session_id"]
+                );
+            } else if v["type"] == "request" {
+                eprintln!("[jam-probe] player command {}", v["message_ident"]);
+            } else if let Some(uri) = v["uri"].as_str().filter(|u| u.contains("social")) {
+                eprintln!("[jam-probe] other social push {uri}");
+            }
+        }
+    }
+
+    let current = native_social(t, &connection, Method::GET, &format!("/social-connect/v2/sessions/current?local_device_id={id}"), None).await;
+    match current {
+        Err(crate::errors::AppError::NotFound(_)) => eprintln!("[jam-probe] current: 404, no jam (expected)"),
+        Ok(v) => {
+            let jam = jam_from(&v);
+            eprintln!(
+                "[jam-probe] current: already in a jam ({:?}, host {:?}); leaving it alone",
+                jam.as_ref().map(|j| &j.session_id),
+                jam.as_ref().map(|j| j.is_host)
+            );
+            return 0;
+        }
+        Err(e) => {
+            eprintln!("[jam-probe] current: {e}");
+            return 1;
+        }
+    }
+
+    let started = native_social(
+        t,
+        &connection,
+        Method::GET,
+        &format!("/social-connect/v2/sessions/current_or_new?activate=true&local_device_id={id}&type=REMOTE"),
+        None,
+    )
+    .await;
+    let jam = match started.map(|v| jam_from(&v)) {
+        Ok(Some(j)) => j,
+        Ok(None) => {
+            eprintln!("[jam-probe] current_or_new: no session in the answer");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("[jam-probe] current_or_new: {e}");
+            return 1;
+        }
+    };
+    eprintln!(
+        "[jam-probe] started {} (host {}, {} member(s), invite {}, host device {:?})",
+        jam.session_id,
+        jam.is_host,
+        jam.members.len(),
+        jam.join_url.is_some(),
+        jam.host_device_id.as_deref().map(|d| d == id)
+    );
+    listen(&mut socket, 4).await;
+    let again = native_social(t, &connection, Method::GET, &format!("/social-connect/v2/sessions/current?local_device_id={id}"), None).await;
+    eprintln!("[jam-probe] current now: {:?}", again.map(|v| jam_from(&v).map(|j| j.session_id)));
+
+    let ended = native_social(
+        t,
+        &connection,
+        Method::DELETE,
+        &format!("/social-connect/v3/sessions/{}?local_device_id={id}", jam.session_id),
+        None,
+    )
+    .await;
+    eprintln!("[jam-probe] end: {:?}", ended.as_ref().map(|_| "ok"));
+    listen(&mut socket, 4).await;
+    let after = native_social(t, &connection, Method::GET, &format!("/social-connect/v2/sessions/current?local_device_id={id}"), None).await;
+    match &after {
+        Err(crate::errors::AppError::NotFound(_)) => eprintln!("[jam-probe] current after end: 404 (gone)"),
+        other => eprintln!("[jam-probe] current after end: {:?}", other.as_ref().map(|v| jam_from(v).map(|j| j.session_id.clone()))),
+    }
+    drop(socket);
+    if ended.is_ok() { 0 } else { 1 }
 }
 
 fn probe_app_data() -> Option<std::path::PathBuf> {

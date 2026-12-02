@@ -1,27 +1,17 @@
 import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getTracksMetadata } from "../api/internal";
-import { resumeOrPlay, setVolume } from "../api/playback";
+import { playTrack, resumeOrPlay, setVolume } from "../api/playback";
+import { nativeJamCommand, type NativeJamMsg } from "../lib/jam";
 import { usePlayerStore } from "../store/player.store";
 import { useQueueStore } from "../store/queue.store";
 import { transportNext, transportPrev } from "./usePlayerControls";
 
 /* What another Spotify app asked the native engine's Connect device to do.
    Pause, resume and seek are carried out in Rust; anything that changes what
-   plays arrives here, because the interface owns the queue. */
-type NativeConnect =
-  | {
-      action: "transfer" | "play";
-      track_id: string | null;
-      position_ms: number;
-      paused: boolean;
-      context_uri: string | null;
-      queue: string[];
-    }
-  | { action: "next" | "prev" }
-  | { action: "queue"; track_id: string }
-  | { action: "options"; shuffle?: boolean | null; repeat_context?: boolean | null; repeat_track?: boolean | null }
-  | { action: "volume"; level: number };
+   plays arrives here, because the interface owns the queue. In a Jam the
+   commands come from social-connect and lib/jam.ts keeps the Jam's queue. */
+type NativeConnect = NativeJamMsg | { action: "volume"; level: number };
 
 async function startFromRemote(trackId: string, queue: string[], contextUri: string | null, positionMs: number, paused: boolean) {
   // the requested track first, then what the other app had queued after it
@@ -39,6 +29,7 @@ async function startFromRemote(trackId: string, queue: string[], contextUri: str
 }
 
 async function handle(msg: NativeConnect) {
+  if (msg.action !== "volume" && nativeJamCommand(msg)) return;
   switch (msg.action) {
     case "transfer":
     case "play":
@@ -55,6 +46,25 @@ async function handle(msg: NativeConnect) {
       if (track) useQueueStore.getState().enqueue(track);
       break;
     }
+    case "set_queue": {
+      // what comes next, replaced whole by the other app
+      const tracks = msg.tracks.length ? await getTracksMetadata(msg.tracks.slice(0, 100).map((t) => t.id)) : [];
+      useQueueStore.getState().setQueue(tracks);
+      break;
+    }
+    case "skip_to": {
+      const q = useQueueStore.getState();
+      const at = q.queue.findIndex((t) => t.id === msg.track_id);
+      const track = at >= 0 ? q.queue[at] : (await getTracksMetadata([msg.track_id]))[0];
+      if (!track) break;
+      if (at >= 0) q.setQueue(q.queue.slice(at + 1));
+      usePlayerStore.getState().setCurrentTrack(track);
+      await playTrack(track.id);
+      break;
+    }
+    case "state":
+      // the player already did it; only a jam keeps a clock of its own
+      break;
     case "options": {
       const q = useQueueStore.getState();
       if (typeof msg.shuffle === "boolean" && msg.shuffle !== q.shuffle) q.toggleShuffle();

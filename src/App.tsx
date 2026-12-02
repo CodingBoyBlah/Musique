@@ -96,6 +96,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useJamSync } from "./hooks/useJamSync";
 import { useNativeConnect } from "./hooks/useNativeConnect";
 import { jamRole } from "./store/jam.store";
+import { jamTrackEnded } from "./lib/jam";
 import { cleanupAsyncListeners } from "./lib/asyncListeners";
 import { isApple } from "./hooks/useProvider";
 
@@ -348,7 +349,11 @@ Home recs so they're cached before the user gets there
         }
 
       if (inJam && (msg.type === "unavailable" || msg.type === "time_to_preload_next_track")) {
-        if (msg.type === "unavailable") toast.error("Can't play this song here. The Jam moves on.");
+        if (msg.type === "unavailable") {
+          toast.error("Can't play this song here. The Jam moves on.");
+          // the native engine has no spirc to move on for it
+          jamTrackEnded(msg.track_id);
+        }
         return;
       }
 
@@ -397,7 +402,7 @@ Home recs so they're cached before the user gets there
         maybeScrobble();
         const { currentTrack, setCurrentTrack } = usePlayerStore.getState();
         trackCompleted(currentTrack);
-        if (inJam) return;
+        if (inJam) return jamTrackEnded(msg.track_id);
         const next = useQueueStore.getState().advance(currentTrack);
         if (next) {
           setCurrentTrack(next);

@@ -115,6 +115,9 @@ export const connectSetShuffle = (on: boolean): Promise<void> => invoke("connect
 export const connectSetRepeat  = (context: boolean, track: boolean): Promise<void> => invoke("connect_set_repeat", { context, track });
 // a jam guest's pause is theirs alone; releasing it rejoins the jam where it is
 export const jamHold           = (hold: boolean): Promise<void> => invoke("jam_hold", { hold });
+// native engine: the jam's song loaded paused, so the host's resume and seek act on it
+export const jamLoadPaused     = (id: string, positionMs: number): Promise<void> =>
+  invoke("jam_load_paused", { id, positionMs: Math.max(0, Math.floor(positionMs)) });
 export const pausePlayback   = (): Promise<void> => {
   ++playbackRequest;
   return invoke("pause_playback");
@@ -144,6 +147,19 @@ export const resumeOrPlay    = (id: string, positionMs: number): Promise<void> =
   store.setPosition(safePos);
   store.setLastPlayingAt(Date.now());
   return invoke<void>("resume_or_play", { id, positionMs: safePos, contextUri: contextUriFor(id) }).catch(playbackFailure(request));
+};
+/* the local player itself, past the jam routing above: a native-engine jam
+   guest plays what social-connect sends it (see lib/jam.ts) */
+export const playLocal = (id: string, positionMs: number): Promise<void> => {
+  const request = ++playbackRequest;
+  const store = usePlayerStore.getState();
+  const safePos = Math.max(0, Math.floor(positionMs || 0));
+  store.setIsRemotePlayback(false);
+  store.setTargetState("playing");
+  store.setPlaying(true);
+  store.setPosition(safePos);
+  store.setLastPlayingAt(Date.now());
+  return invoke<void>("resume_or_play", { id, positionMs: safePos, contextUri: null }).catch(playbackFailure(request));
 };
 export const stopPlayback    = (): Promise<void>                     => invoke("stop_playback");
 export const seekPlayback    = (positionMs: number): Promise<void>   => {

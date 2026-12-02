@@ -58,8 +58,10 @@ pub fn poke() {
     }
 }
 
-/// Stop announcing the device.
+/// Stop announcing the device (sign-out, account switch, engine change).
 pub async fn stop() {
+    // a jam hold never outlives the account or device it was made on
+    hold(false);
     if let Some(running) = RUNNING.lock().await.take() {
         running.task.abort();
         forget();
@@ -93,6 +95,7 @@ pub async fn apply(app: &AppHandle) {
             r.task.abort();
         }
         forget();
+        hold(false);
         eprintln!("[native connect] device withdrawn");
     }
 }
@@ -230,6 +233,34 @@ pub(super) fn remember(our_id: &str, cluster: &[u8]) {
 
 fn forget() {
     *CLUSTER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LINK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The announced device and the dealer connection it is registered on: what
+/// a social-connect (Jam) call is bound to.
+#[derive(Clone, Debug)]
+pub struct Link {
+    pub connection: String,
+    pub device:     String,
+}
+
+static LINK: std::sync::Mutex<Option<Link>> = std::sync::Mutex::new(None);
+
+/// The device as announced right now, if it is.
+pub fn link() -> Option<Link> {
+    LINK.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// A jam guest paused just for themselves (librespot's jam hold): the host's
+/// pause, resume and seek then leave the player alone.
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn hold(on: bool) {
+    HELD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn held() -> bool {
+    HELD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn known() -> Option<(String, Vec<u8>)> {
@@ -476,7 +507,19 @@ impl Device {
         )
         .await;
         match result {
-            Ok((status, cluster)) if status.is_success() => remember(&self.id, &cluster),
+            Ok((status, cluster)) if status.is_success() => {
+                remember(&self.id, &cluster);
+                let link = Link { connection: self.connection.clone(), device: self.id.clone() };
+                let fresh = LINK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .replace(link)
+                    .is_none_or(|old| old.connection != self.connection);
+                // jam calls were refused while the device was down: look again
+                if fresh {
+                    let _ = self.app.emit("social:jam-updated", Value::Null);
+                }
+            }
             Ok((status, _)) => eprintln!("[native connect] state refused: {status}"),
             Err(e) => eprintln!("[native connect] state not sent: {e}"),
         }
@@ -588,16 +631,34 @@ impl Device {
                 }));
                 true
             }
-            "pause" => super::player::pause(&self.app).await.is_ok(),
-            "resume" => super::player::resume(&self.app).await.is_ok(),
+            // a jam guest keeps the jam's clock from these (lib/jam.ts); one
+            // who paused for themselves stays paused through the host's
+            "pause" | "resume" => {
+                let playing = endpoint == "resume";
+                emit(json!({ "action": "state", "playing": playing }));
+                if held() {
+                    return true;
+                }
+                if playing { super::player::resume(&self.app).await } else { super::player::pause(&self.app).await }.is_ok()
+            }
             "seek_to" => {
                 let value = command["value"].as_i64().or_else(|| command["position"].as_i64()).unwrap_or(0);
-                let target = if command["relative"].as_str() == Some("current") {
-                    (snapshot(&self.app).await.position_ms as i64 + value).max(0)
-                } else {
-                    value.max(0)
-                };
+                let relative = command["relative"].as_str() == Some("current");
+                if held() {
+                    if !relative {
+                        emit(json!({ "action": "state", "position_ms": value.max(0) }));
+                    }
+                    return true;
+                }
+                let target = if relative { (snapshot(&self.app).await.position_ms as i64 + value).max(0) } else { value.max(0) };
+                emit(json!({ "action": "state", "position_ms": target }));
                 super::player::seek(&self.app, target as u32).await.is_ok()
+            }
+            // a named track is a jump to it (a queue row picked in a jam);
+            // anything else named (an episode) is a plain skip below
+            "skip_next" | "skip_prev" if skip_target(command).is_some() => {
+                emit(skip_target(command).unwrap_or_default());
+                true
             }
             "skip_next" => {
                 emit(json!({ "action": "next" }));
@@ -608,10 +669,19 @@ impl Device {
                 true
             }
             "add_to_queue" => {
-                let Some(uri) = command["track"]["uri"].as_str() else { return false };
-                emit(json!({ "action": "queue", "track_id": uri.rsplit(':').next().unwrap_or(uri) }));
+                let Some(entry) = queue_entry(&command["track"]) else { return false };
+                emit(json!({ "action": "queue", "track_id": entry["id"], "queued_by": entry["queued_by"] }));
                 true
             }
+            // what comes next, replaced whole: how a jam hands out its edits
+            "set_queue" => {
+                let tracks: Vec<Value> =
+                    command["next_tracks"].as_array().into_iter().flatten().filter_map(queue_entry).collect();
+                emit(json!({ "action": "set_queue", "tracks": tracks }));
+                true
+            }
+            // smart shuffle's lens on the playing context; nothing to change here
+            "update_context" => true,
             "set_shuffling_context" => {
                 emit(json!({ "action": "options", "shuffle": command["value"].as_bool() }));
                 true
@@ -625,17 +695,48 @@ impl Device {
                 true
             }
             "set_options" => {
-                emit(json!({
-                    "action": "options",
-                    "shuffle": command["shuffling_context"].as_bool(),
-                    "repeat_context": command["repeating_context"].as_bool(),
-                    "repeat_track": command["repeating_track"].as_bool(),
-                }));
+                let options = [
+                    command["shuffling_context"].as_bool(),
+                    command["repeating_context"].as_bool(),
+                    command["repeating_track"].as_bool(),
+                ];
+                // `modes` alone (a jam's {"jam": "on"}) asks nothing of the player
+                if options.iter().any(Option::is_some) {
+                    emit(json!({
+                        "action": "options",
+                        "shuffle": options[0],
+                        "repeat_context": options[1],
+                        "repeat_track": options[2],
+                    }));
+                }
                 true
             }
             _ => false,
         }
     }
+}
+
+/// A connect `ProvidedTrack` (json) as the interface's queue row: the track id
+/// and, in a jam, who added it. Episodes and anything else are skipped.
+fn queue_entry(track: &Value) -> Option<Value> {
+    let uri = track["uri"].as_str().filter(|u| u.starts_with("spotify:track:"))?;
+    let meta = &track["metadata"];
+    let queued_by = ["added_by", "added_by_username", "adder", "queued_by"]
+        .iter()
+        .find_map(|k| meta[*k].as_str().filter(|s| !s.is_empty()));
+    Some(json!({
+        "id": uri.rsplit(':').next().unwrap_or(uri),
+        "uri": uri,
+        "uid": track["uid"].as_str().unwrap_or_default(),
+        "provider": track["provider"].as_str().unwrap_or("context"),
+        "queued_by": queued_by,
+    }))
+}
+
+/// `skip_next`/`skip_prev` naming a track: play that one.
+fn skip_target(command: &Value) -> Option<Value> {
+    let entry = queue_entry(&command["track"])?;
+    Some(json!({ "action": "skip_to", "track_id": entry["id"] }))
 }
 
 struct Transfer {
@@ -690,6 +791,24 @@ fn decode_payload(envelope: &Value, raw: &str) -> Option<Vec<u8>> {
         return Some(out);
     }
     Some(bytes)
+}
+
+/// A dealer message on social-connect's `session_update` topic, as the
+/// `social:jam-updated` event carries it. The payload is JSON: the object
+/// itself (what Spotify sends today), JSON text, or base64 of either.
+pub(super) fn jam_push(envelope: &Value) -> Option<Value> {
+    let uri = envelope["uri"].as_str()?;
+    if !uri.contains("social-connect/v2/session_update") {
+        return None;
+    }
+    let decoded = match envelope["payloads"].as_array()?.first()? {
+        Value::Object(_) => envelope["payloads"][0].clone(),
+        Value::String(raw) => serde_json::from_str(raw)
+            .ok()
+            .or_else(|| decode_payload(envelope, raw).and_then(|b| serde_json::from_slice(&b).ok()))?,
+        _ => return None,
+    };
+    Some(crate::internal::dealer::jam_update(&decoded))
 }
 
 async fn run(app: AppHandle, poke: Arc<Notify>) {
@@ -815,6 +934,8 @@ async fn session(app: &AppHandle, poke: &Notify) -> Result<(), String> {
                                 let level = (volume.min(65535) * 100 / 65535) as u8;
                                 let _ = app.emit("native:connect", json!({ "action": "volume", "level": level }));
                             }
+                        } else if let Some(update) = jam_push(&v) {
+                            let _ = app.emit("social:jam-updated", update);
                         }
                     }
                     _ => {}
@@ -848,5 +969,50 @@ mod tests {
         assert!(t.paused);
         assert_eq!(t.context_uri.as_deref(), Some("spotify:playlist:x"));
         assert_eq!(t.queue, vec!["0OdUWJ0sBjDrqHygGUXeCF"]);
+    }
+
+    #[test]
+    fn reads_jam_queue_commands() {
+        let set: Value = serde_json::from_str(
+            r#"{"endpoint": "set_queue", "next_tracks": [
+                {"uri": "spotify:track:aaa", "uid": "q0", "provider": "queue", "metadata": {"added_by_username": "pal"}},
+                {"uri": "spotify:episode:eee", "provider": "context"},
+                {"uri": "spotify:track:bbb", "provider": "context", "metadata": {}}]}"#,
+        )
+        .unwrap();
+        let rows: Vec<Value> = set["next_tracks"].as_array().unwrap().iter().filter_map(queue_entry).collect();
+        assert_eq!(rows.len(), 2, "episodes are left out");
+        assert_eq!(rows[0]["id"], "aaa");
+        assert_eq!(rows[0]["provider"], "queue");
+        assert_eq!(rows[0]["queued_by"], "pal");
+        assert!(rows[1]["queued_by"].is_null());
+
+        let skip = json!({ "endpoint": "skip_next", "track": { "uri": "spotify:track:ccc", "uid": "x" } });
+        assert_eq!(skip_target(&skip), Some(json!({ "action": "skip_to", "track_id": "ccc" })));
+        assert_eq!(skip_target(&json!({ "endpoint": "skip_next" })), None);
+        // an episode named is no jump: the command falls through to a plain skip
+        assert_eq!(skip_target(&json!({ "endpoint": "skip_next", "track": { "uri": "spotify:episode:e" } })), None);
+    }
+
+    #[test]
+    fn reads_jam_pushes() {
+        let push = json!({
+            "type": "message",
+            "uri": "social-connect/v2/session_update",
+            "payloads": [{ "reason": "YOU_JOINED", "session": { "session_id": "s1", "session_owner_id": "h" } }],
+        });
+        let update = jam_push(&push).unwrap();
+        assert_eq!(update["reason"], "YOU_JOINED");
+        assert_eq!(update["session"]["session_id"], "s1");
+
+        // JSON text and base64 payloads read the same
+        let text = r#"{"reason":"SESSION_DELETED"}"#;
+        let as_text = json!({ "uri": "hm://social-connect/v2/session_update", "payloads": [text] });
+        assert_eq!(jam_push(&as_text).unwrap()["reason"], "SESSION_DELETED");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(text);
+        let as_b64 = json!({ "uri": "social-connect/v2/session_update", "payloads": [b64] });
+        assert_eq!(jam_push(&as_b64).unwrap()["reason"], "SESSION_DELETED");
+
+        assert!(jam_push(&json!({ "uri": "hm://connect-state/v1/cluster", "payloads": [{}] })).is_none());
     }
 }

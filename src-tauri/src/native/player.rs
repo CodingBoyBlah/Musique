@@ -108,6 +108,12 @@ fn unplayable(e: &AppError) -> bool {
 
 /// Load `id` and play it from `position_ms`.
 pub async fn play(app: &AppHandle, id: &str, position_ms: u32) -> Result<(), AppError> {
+    load(app, id, position_ms, false).await
+}
+
+/// Load `id` at `position_ms`, playing or paused there (a jam guest's paused
+/// handover, so the host's resume and seek then act on the right song).
+pub async fn load(app: &AppHandle, id: &str, position_ms: u32, paused: bool) -> Result<(), AppError> {
     let asked = Instant::now();
     let track_id = bare_id(id).to_string();
     let ticket = claim();
@@ -129,6 +135,10 @@ pub async fn play(app: &AppHandle, id: &str, position_ms: u32) -> Result<(), App
             Ok(o) => o,
             Err(e) if unplayable(&e) => {
                 eprintln!("[native] {track_id} unavailable: {e}");
+                // a newer load took over meanwhile: this one must not skip it
+                if !current(ticket) {
+                    return Ok(());
+                }
                 let _ = app.emit(
                     "player:event",
                     crate::playback::PlayerMsg::Unavailable { track_id: Some(track_id.clone()) },
@@ -174,6 +184,9 @@ pub async fn play(app: &AppHandle, id: &str, position_ms: u32) -> Result<(), App
     }
     if let Some(player) = guard.as_ref() {
         player.play_source(&track_id, decoder, duration_ms, gain, position_ms);
+        if paused {
+            player.pause()?;
+        }
     }
     drop(guard);
     *ACTIVE.lock().unwrap() = Some(Active { id: track_id.clone(), handle, len, duration_ms });

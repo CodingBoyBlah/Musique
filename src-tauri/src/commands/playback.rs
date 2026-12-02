@@ -2722,10 +2722,28 @@ pub async fn connect_set_repeat(app: AppHandle, context: bool, track: bool) -> R
     with_spirc(&app, |inner| inner.set_repeat(context, track)).await
 }
 
+/// a native-engine jam guest's paused handover: the song loaded and paused at
+/// `position_ms`, so the host's resume and seek act on it (spirc does this
+/// for itself). nothing to do on any other player
+#[tauri::command]
+pub async fn jam_load_paused(app: AppHandle, id: String, position_ms: u32) -> Result<(), AppError> {
+    if !uses_native(&app).await || id.starts_with("spotify:episode:") {
+        return Ok(());
+    }
+    crate::native::player::load(&app, &id, position_ms, true).await
+}
+
 /// a jam guest's pause is theirs alone (hold = true); resuming rejoins the
 /// jam where it has got to meanwhile
 #[tauri::command]
 pub async fn jam_hold(app: AppHandle, hold: bool) -> Result<(), AppError> {
+    // the native engine has no spirc: the interface pauses and rejoins, and
+    // its device only has to stop following the host meanwhile
+    let pool = app.state::<AppState>().db.clone();
+    if crate::native::chosen(&pool).await {
+        crate::native::connect::hold(hold);
+        return Ok(());
+    }
     with_spirc(&app, |inner| inner.set_jam_hold(hold)).await
 }
 
