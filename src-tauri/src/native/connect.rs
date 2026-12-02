@@ -366,7 +366,7 @@ fn sender(to: &str) -> String {
 }
 
 async fn post_json(token: &str, method: Method, path: &str, body: &Value) -> Result<(), crate::errors::AppError> {
-    let (status, bytes) = spclient::request(
+    let (status, bytes) = spclient::request_once(
         token,
         method,
         path,

@@ -890,6 +890,276 @@ async fn search(token: &str, url: &url::Url) -> Result<Value, AppError> {
     Ok(out)
 }
 
+// ─── playlist edits (playlist4 changes, the way Sonora writes them) ─────────
+
+const PROTOBUF: &str = "application/x-protobuf";
+
+/// playlist4 `ListChanges`: one delta applying `ops` in turn, on `revision`
+/// (or on whatever the list holds when there is none).
+fn list_changes(revision: Option<&[u8]>, ops: Vec<Msg>) -> Vec<u8> {
+    let mut delta = Msg::new();
+    for op in ops {
+        delta = delta.msg(2, op);
+    }
+    // ChangeInfo.source.client = CLIENT
+    delta = delta.msg(4, Msg::new().msg(10, Msg::new().varint(1, 2)));
+    let mut changes = Msg::new();
+    if let Some(r) = revision {
+        changes = changes.bytes(1, r);
+    }
+    changes.msg(2, delta).varint(3, 1).into_vec()
+}
+
+fn item_msg(uri: &str) -> Msg {
+    Msg::new().string(1, uri)
+}
+
+/// Op ADD: `uris` at `index`, or at the end.
+fn op_add(uris: &[String], index: Option<usize>) -> Msg {
+    let mut add = Msg::new();
+    if let Some(i) = index {
+        add = add.varint(1, i as u64);
+    }
+    for uri in uris {
+        add = add.msg(2, item_msg(uri));
+    }
+    if index.is_none() {
+        add = add.varint(4, 1); // add_last
+    }
+    Msg::new().varint(1, 2).msg(2, add)
+}
+
+/// Op REM: the one `uri` at `index` in the base revision.
+fn op_rem(uri: &str, index: usize) -> Msg {
+    let rem = Msg::new().varint(1, index as u64).varint(2, 1).msg(3, item_msg(uri)).varint(7, 1);
+    Msg::new().varint(1, 3).msg(3, rem)
+}
+
+/// Op UPDATE_LIST_ATTRIBUTES: name, description, collaborative.
+fn op_list_attributes(name: Option<&str>, description: Option<&str>, collaborative: Option<bool>) -> Msg {
+    let mut values = Msg::new();
+    if let Some(n) = name {
+        values = values.string(1, n);
+    }
+    if let Some(d) = description {
+        values = values.string(2, d);
+    }
+    if let Some(c) = collaborative {
+        values = values.varint(4, c as u64);
+    }
+    Msg::new().varint(1, 6).msg(6, Msg::new().msg(1, Msg::new().msg(1, values)))
+}
+
+/// Op UPDATE_ITEM_ATTRIBUTES on a rootlist entry: its public flag.
+fn op_public(index: usize, public: bool) -> Msg {
+    let update = Msg::new()
+        .varint(1, index as u64)
+        .msg(2, Msg::new().msg(1, Msg::new().varint(10, public as u64)));
+    Msg::new().varint(1, 5).msg(5, update)
+}
+
+/// A list's revision and every item uri in order (folder markers included,
+/// so indices match what Spotify applies an edit to).
+async fn list_snapshot(token: &str, base: &str) -> Result<(Vec<u8>, Vec<String>), AppError> {
+    let path = format!("{base}?decorate=revision&from=0&length=100000");
+    let body = spclient::fetch(token, Method::GET, &path, &[("Accept", PROTOBUF)], None).await?;
+    let f = Fields::parse(&body).ok_or_else(|| AppError::Network("unreadable list".into()))?;
+    let revision = f
+        .bytes(1)
+        .filter(|r| !r.is_empty())
+        .ok_or_else(|| AppError::Network("list has no revision".into()))?
+        .to_vec();
+    let uris = f
+        .msg(5)
+        .map(|c| {
+            c.all_bytes(3)
+                .into_iter()
+                .map(|raw| Fields::parse(raw).and_then(|i| i.string(1).map(str::to_string)).unwrap_or_default())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((revision, uris))
+}
+
+async fn rootlist_base(token: &str) -> Result<String, AppError> {
+    Ok(format!("/playlist/v2/user/{}/rootlist", urlencode(&username(token).await?)))
+}
+
+async fn post_changes(token: &str, path: &str, body: Vec<u8>) -> Result<bytes::Bytes, AppError> {
+    spclient::fetch_once(token, Method::POST, path, &[("Content-Type", PROTOBUF), ("Accept", PROTOBUF)], Some(body)).await
+}
+
+async fn edit_playlist(token: &str, id: &str, revision: Option<&[u8]>, ops: Vec<Msg>) -> Result<(), AppError> {
+    let done = post_changes(token, &format!("/playlist/v2/playlist/{id}/changes"), list_changes(revision, ops)).await;
+    *ROOTLIST.lock().unwrap() = None;
+    done.map(drop)
+}
+
+async fn edit_rootlist(token: &str, revision: Option<&[u8]>, ops: Vec<Msg>) -> Result<(), AppError> {
+    let path = format!("{}/changes", rootlist_base(token).await?);
+    let done = post_changes(token, &path, list_changes(revision, ops)).await;
+    *ROOTLIST.lock().unwrap() = None;
+    done.map(drop)
+}
+
+/// An op on this playlist's rootlist entry, at its index in the current revision.
+async fn edit_rootlist_entry(token: &str, id: &str, op: impl FnOnce(&str, usize) -> Msg) -> Result<(), AppError> {
+    let uri = format!("spotify:playlist:{id}");
+    let (revision, items) = list_snapshot(token, &rootlist_base(token).await?).await?;
+    let index = items
+        .iter()
+        .position(|u| *u == uri)
+        .ok_or_else(|| AppError::NotFound(format!("playlist {id} is not in your library")))?;
+    edit_rootlist(token, Some(&revision), vec![op(&uri, index)]).await
+}
+
+/// Follow: add to the library, at the top as Spotify's apps do. Already
+/// followed is a no-op, like the Web API.
+async fn follow_playlist(token: &str, id: &str) -> Result<(), AppError> {
+    let uri = format!("spotify:playlist:{id}");
+    let (revision, items) = list_snapshot(token, &rootlist_base(token).await?).await?;
+    if items.contains(&uri) {
+        return Ok(());
+    }
+    edit_rootlist(token, Some(&revision), vec![op_add(&[uri], Some(0))]).await
+}
+
+/// Unfollow: every library entry for it (a double follow leaves two).
+async fn unfollow_playlist(token: &str, id: &str) -> Result<(), AppError> {
+    let uri = format!("spotify:playlist:{id}");
+    let (revision, items) = list_snapshot(token, &rootlist_base(token).await?).await?;
+    let ops: Vec<Msg> = removals(&items, &[uri]).into_iter().map(|(i, u)| op_rem(&u, i)).collect();
+    if ops.is_empty() {
+        return Ok(());
+    }
+    edit_rootlist(token, Some(&revision), ops).await
+}
+
+/// POST /users/{id}/playlists.
+async fn create_playlist(token: &str, body: Option<&Value>) -> Result<Value, AppError> {
+    let b = body.cloned().unwrap_or(Value::Null);
+    let name = b["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).unwrap_or("New Playlist").to_string();
+    let reply = post_changes(
+        token,
+        "/playlist/v2/playlist",
+        list_changes(None, vec![op_list_attributes(Some(&name), None, None)]),
+    )
+    .await?;
+    let uri = Fields::parse(&reply)
+        .and_then(|f| f.string(1).map(str::to_string))
+        .filter(|u| u.starts_with("spotify:playlist:"))
+        .ok_or_else(|| AppError::Network("Spotify did not name the new playlist".into()))?;
+    let id = uri_id(&uri).to_string();
+    let description = b["description"].as_str().filter(|d| !d.trim().is_empty());
+    // the playlist exists from here on, so a later step failing must not read
+    // as "not created" (a retry would make a second one); only following,
+    // without which it can't be seen at all, is an error.
+    // Creating keeps no attributes on its own (Sonora names it again too).
+    if let Err(e) = edit_playlist(token, &id, None, vec![op_list_attributes(Some(&name), description, None)]).await {
+        eprintln!("[native] naming new playlist {id}: {e}");
+    }
+    follow_playlist(token, &id).await?;
+    if let Some(public) = b["public"].as_bool() {
+        if let Err(e) = edit_rootlist_entry(token, &id, |_, index| op_public(index, public)).await {
+            eprintln!("[native] visibility of new playlist {id}: {e}");
+        }
+    }
+    let user = username(token).await?;
+    Ok(json!({
+        "id": id,
+        "uri": uri,
+        "name": name,
+        "type": "playlist",
+        "owner": owner(&user),
+        "tracks": { "total": 0 },
+    }))
+}
+
+/// PUT /playlists/{id}: name, description, collaborative, public.
+async fn change_playlist(token: &str, id: &str, body: Option<&Value>) -> Result<(), AppError> {
+    let b = body.cloned().unwrap_or(Value::Null);
+    let name = b["name"].as_str();
+    let description = b["description"].as_str();
+    let collaborative = b["collaborative"].as_bool();
+    if name.is_some() || description.is_some() || collaborative.is_some() {
+        edit_playlist(token, id, None, vec![op_list_attributes(name, description, collaborative)]).await?;
+    }
+    if let Some(public) = b["public"].as_bool() {
+        edit_rootlist_entry(token, id, |_, index| op_public(index, public)).await?;
+    }
+    Ok(())
+}
+
+/// POST /playlists/{id}/tracks: `uris` at `position`, or at the end.
+async fn add_playlist_items(token: &str, id: &str, url: &url::Url, body: Option<&Value>) -> Result<Value, AppError> {
+    let mut uris: Vec<String> = body
+        .and_then(|b| b["uris"].as_array())
+        .map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    if uris.is_empty() {
+        uris = query(url, "uris").map(|q| q.split(',').map(str::to_string).collect()).unwrap_or_default();
+    }
+    if uris.is_empty() {
+        return Err(AppError::InvalidInput("nothing to add".into()));
+    }
+    let position = body
+        .and_then(|b| b["position"].as_u64())
+        .or_else(|| query(url, "position").and_then(|p| p.parse().ok()))
+        .map(|p| p as usize);
+    edit_playlist(token, id, None, vec![op_add(&uris, position)]).await?;
+    Ok(json!({ "snapshot_id": Value::Null }))
+}
+
+/// Which items a removal takes out: every occurrence, highest index first so
+/// removals in one delta don't shift the ones after them.
+fn removals(items: &[String], wanted: &[String]) -> Vec<(usize, String)> {
+    items.iter().enumerate().rev().filter(|(_, u)| wanted.contains(u)).map(|(i, u)| (i, u.clone())).collect()
+}
+
+/// DELETE /playlists/{id}/tracks: every occurrence of each uri, against one revision.
+async fn remove_playlist_items(token: &str, id: &str, body: Option<&Value>) -> Result<Value, AppError> {
+    let wanted: Vec<String> = body
+        .and_then(|b| b["tracks"].as_array().or_else(|| b["items"].as_array()))
+        .map(|a| a.iter().filter_map(|t| t["uri"].as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    if wanted.is_empty() {
+        return Err(AppError::InvalidInput("nothing to remove".into()));
+    }
+    let (revision, items) = list_snapshot(token, &format!("/playlist/v2/playlist/{id}")).await?;
+    let ops: Vec<Msg> = removals(&items, &wanted).into_iter().map(|(i, u)| op_rem(&u, i)).collect();
+    if !ops.is_empty() {
+        edit_playlist(token, id, Some(&revision), ops).await?;
+    }
+    Ok(json!({ "snapshot_id": Value::Null }))
+}
+
+/// The playlist write a Web API request names, if it is one.
+async fn playlist_write(
+    token: &str,
+    method: &Method,
+    segs: &[&str],
+    url: &url::Url,
+    body: Option<&Value>,
+) -> Option<Result<Value, AppError>> {
+    let done = match (method.clone(), segs) {
+        (Method::POST, ["users", _, "playlists"] | ["me", "playlists"]) => create_playlist(token, body).await,
+        (Method::PUT, ["playlists", id]) => change_playlist(token, id, body).await.map(|()| Value::Null),
+        (Method::PUT, ["playlists", id, "followers"]) => async {
+            follow_playlist(token, id).await?;
+            if let Some(public) = body.and_then(|b| b["public"].as_bool()) {
+                edit_rootlist_entry(token, id, |_, index| op_public(index, public)).await?;
+            }
+            Ok(Value::Null)
+        }
+        .await,
+        (Method::DELETE, ["playlists", id, "followers"]) => unfollow_playlist(token, id).await.map(|()| Value::Null),
+        (Method::POST, ["playlists", id, "tracks" | "items"]) => add_playlist_items(token, id, url, body).await,
+        (Method::DELETE, ["playlists", id, "tracks" | "items"]) => remove_playlist_items(token, id, body).await,
+        _ => return None,
+    };
+    Some(done)
+}
+
 // ─── remote control (Spotify Connect) ────────────────────────────────────────
 
 /// `/me/player`: what the account's active device plays, from the Connect
@@ -1046,6 +1316,9 @@ pub async fn write(token: &str, method: &Method, raw_url: &str, body: Option<&Va
     if let ["me", "player", rest @ ..] = segs.as_slice() {
         return remote_command(token, rest, &url, body).await.map(|()| Value::Null);
     }
+    if let Some(done) = playlist_write(token, method, &segs, &url, body).await {
+        return done;
+    }
     let saved = match *method {
         Method::PUT | Method::POST => true,
         Method::DELETE => false,
@@ -1068,6 +1341,33 @@ pub async fn write(token: &str, method: &Method, raw_url: &str, body: Option<&Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_changes_match_sonoras_layout() {
+        // ListChanges{base_revision 1, deltas 2{ops 2, info 4{source 10{client 1}}}, want_resulting_revisions 3}
+        let body = list_changes(Some(b"rev"), vec![op_rem("spotify:track:a", 4)]);
+        let f = Fields::parse(&body).unwrap();
+        assert_eq!(f.bytes(1), Some(&b"rev"[..]));
+        assert_eq!(f.varint(3), Some(1));
+        let delta = f.msg(2).unwrap();
+        assert_eq!(delta.msg(4).and_then(|i| i.msg(10)).and_then(|s| s.varint(1)), Some(2));
+        let op = delta.msg(2).unwrap();
+        assert_eq!(op.varint(1), Some(3)); // REM
+        let rem = op.msg(3).unwrap();
+        assert_eq!((rem.varint(1), rem.varint(2), rem.varint(7)), (Some(4), Some(1), Some(1)));
+        assert_eq!(rem.msg(3).and_then(|i| i.string(1).map(str::to_string)).as_deref(), Some("spotify:track:a"));
+        // appending marks add_last and names no index
+        let raw = op_add(&["spotify:track:b".into()], None).into_vec();
+        let add = Fields::parse(&raw).unwrap().msg(2).unwrap();
+        assert_eq!((add.varint(1), add.varint(4)), (None, Some(1)));
+    }
+
+    #[test]
+    fn removes_every_occurrence_from_the_end() {
+        let items: Vec<String> = ["a", "b", "a", "c", "a"].iter().map(|s| s.to_string()).collect();
+        let picked: Vec<usize> = removals(&items, &["a".to_string()]).into_iter().map(|(i, _)| i).collect();
+        assert_eq!(picked, vec![4, 2, 0]);
+    }
 
     #[test]
     fn formats_web_api_timestamps() {

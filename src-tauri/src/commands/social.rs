@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::{errors::AppError, internal::spclient};
 
@@ -269,7 +269,21 @@ async fn first_ok(app: &AppHandle, calls: &[(reqwest::Method, String)]) -> Resul
 }
 
 async fn local_device(app: &AppHandle) -> Result<String, AppError> {
+    native_unsupported(app).await?;
     Ok(spclient::session(app).await?.device_id().to_string())
+}
+
+/// Jam rides on librespot's Connect player, which owns the jam's queue; the
+/// native engine has no such player yet, so a jam is refused plainly there
+/// instead of failing on a session that is off by design.
+async fn native_unsupported(app: &AppHandle) -> Result<(), AppError> {
+    let pool = app.state::<crate::state::AppState>().db.clone();
+    if crate::native::chosen(&pool).await {
+        return Err(AppError::InvalidInput(
+            "Jam needs the librespot player for now. Switch Spotify player to librespot in Settings to start or join one.".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// the join token out of anything a person might paste: the open.spotify.com
@@ -340,6 +354,10 @@ async fn join_token_from(link: &str) -> Result<String, AppError> {
 pub async fn get_jam(app: AppHandle) -> Result<Option<JamSession>, AppError> {
     // Spotify-only: an Apple Music account has none
     if crate::apple::is_active() {
+        return Ok(None);
+    }
+    // the native engine joins no jam (see native_unsupported)
+    if native_unsupported(&app).await.is_err() {
         return Ok(None);
     }
     let device = local_device(&app).await?;

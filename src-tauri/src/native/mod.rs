@@ -109,6 +109,9 @@ pub fn probe() -> i32 {
     if std::env::args().any(|a| a == "--connect") {
         return rt.block_on(probe_connect());
     }
+    if std::env::args().any(|a| a == "--playlists") {
+        return rt.block_on(probe_playlists());
+    }
     rt.block_on(probe_engine(track))
 }
 
@@ -598,6 +601,105 @@ async fn probe_connect() -> i32 {
             1
         }
     }
+}
+
+
+/// `--native-probe --playlists`: playlist edits through the Web API router
+/// the app uses, on a throwaway playlist that is deleted at the end.
+async fn probe_playlists() -> i32 {
+    use reqwest::Method;
+    use serde_json::json;
+    let Some(app_data) = probe_app_data() else { return 12 };
+    let db_url = format!("sqlite:{}", app_data.join("spotify-client.db").display().to_string().replace('\\', "/"));
+    let Ok(pool) = sqlx::SqlitePool::connect(&db_url).await else { return 13 };
+    let auth_state = tokio::sync::RwLock::new(crate::auth::init_auth_state(&pool).await);
+    let bearer = match probe_bearer(&pool, &auth_state, &app_data).await {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[playlists] no bearer: {e}");
+            return 3;
+        }
+    };
+    webapi::set_username(&bearer.username);
+    let t = bearer.token.as_str();
+    const API: &str = "https://api.spotify.com/v1";
+    let mut failed = 0;
+    macro_rules! step {
+        ($label:expr, $fut:expr) => {{
+            let started = std::time::Instant::now();
+            let r = $fut.await;
+            match &r {
+                Ok(_) => eprintln!("[playlists] OK  {:<44} {:>5}ms", $label, started.elapsed().as_millis()),
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("[playlists] BAD {}: {e}", $label);
+                }
+            }
+            r
+        }};
+    }
+    let created = step!(
+        "create",
+        webapi::write(t, &Method::POST, &format!("{API}/users/{}/playlists", bearer.username),
+            Some(&json!({ "name": "Musique probe (delete me)", "description": "made by --native-probe", "public": false })))
+    );
+    let Ok(created) = created else { return 1 };
+    let id = created["id"].as_str().unwrap_or_default().to_string();
+    let read = |label: &'static str| {
+        let id = id.clone();
+        async move {
+            let v = webapi::get(t, &format!("{API}/playlists/{id}")).await?;
+            let uris: Vec<String> = v["tracks"]["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i["track"]["id"].as_str().map(str::to_string))
+                .collect();
+            eprintln!("[playlists]     {label}: {:?} / {:?} / tracks {uris:?}", v["name"].as_str(), v["description"].as_str());
+            Ok::<_, crate::errors::AppError>((v, uris))
+        }
+    };
+    let listed = webapi::get(t, &format!("{API}/me/playlists?limit=50")).await.ok();
+    let in_library = listed.as_ref().and_then(|l| l["items"].as_array()).is_some_and(|a| a.iter().any(|p| p["id"].as_str() == Some(&id)));
+    eprintln!("[playlists]     in the library after create: {in_library}");
+    if !in_library {
+        failed += 1;
+    }
+    let _ = step!("read back", read("created"));
+    let _ = step!("rename + describe", webapi::write(t, &Method::PUT, &format!("{API}/playlists/{id}"),
+        Some(&json!({ "name": "Musique probe (renamed)", "description": "edited" }))));
+    let _ = step!("add 2 tracks", webapi::write(t, &Method::POST, &format!("{API}/playlists/{id}/tracks"),
+        Some(&json!({ "uris": ["spotify:track:4uLU6hMCjMI75M1A2tKUQC", "spotify:track:6nJPHXRpKYv2yqtalEjKy5"] }))));
+    let _ = step!("insert at position 0", webapi::write(t, &Method::POST, &format!("{API}/playlists/{id}/tracks"),
+        Some(&json!({ "uris": ["spotify:track:6nJPHXRpKYv2yqtalEjKy5"], "position": 0 }))));
+    if let Ok((_, uris)) = step!("read back", read("after adds")) {
+        let want = ["6nJPHXRpKYv2yqtalEjKy5", "4uLU6hMCjMI75M1A2tKUQC", "6nJPHXRpKYv2yqtalEjKy5"];
+        if uris != want {
+            failed += 1;
+            eprintln!("[playlists] BAD order, wanted {want:?}");
+        }
+    }
+    let _ = step!("remove every copy of one", webapi::write(t, &Method::DELETE, &format!("{API}/playlists/{id}/tracks"),
+        Some(&json!({ "tracks": [{ "uri": "spotify:track:6nJPHXRpKYv2yqtalEjKy5" }] }))));
+    if let Ok((v, uris)) = step!("read back", read("after remove")) {
+        if uris != ["4uLU6hMCjMI75M1A2tKUQC"] || v["name"].as_str() != Some("Musique probe (renamed)") {
+            failed += 1;
+            eprintln!("[playlists] BAD state after edits");
+        }
+    }
+    let _ = step!("make public", webapi::write(t, &Method::PUT, &format!("{API}/playlists/{id}"), Some(&json!({ "public": true }))));
+    let _ = step!("collaborative", webapi::write(t, &Method::PUT, &format!("{API}/playlists/{id}"), Some(&json!({ "collaborative": true, "public": false }))));
+    let _ = step!("unfollow (delete)", webapi::write(t, &Method::DELETE, &format!("{API}/playlists/{id}/followers"), None));
+    let listed = webapi::get(t, &format!("{API}/me/playlists?limit=50")).await.ok();
+    let gone = !listed.as_ref().and_then(|l| l["items"].as_array()).is_some_and(|a| a.iter().any(|p| p["id"].as_str() == Some(&id)));
+    eprintln!("[playlists]     gone from the library: {gone}");
+    if !gone {
+        failed += 1;
+    }
+    let _ = step!("follow again", webapi::write(t, &Method::PUT, &format!("{API}/playlists/{id}/followers"), Some(&json!({ "public": false }))));
+    let _ = step!("unfollow again", webapi::write(t, &Method::DELETE, &format!("{API}/playlists/{id}/followers"), None));
+    eprintln!("[playlists] {failed} failed");
+    if failed == 0 { 0 } else { 1 }
 }
 
 fn probe_app_data() -> Option<std::path::PathBuf> {

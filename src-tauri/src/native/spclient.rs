@@ -108,6 +108,30 @@ pub async fn request(
     headers: &[(&str, &str)],
     body: Option<Vec<u8>>,
 ) -> Result<(StatusCode, bytes::Bytes), AppError> {
+    request_on(token, method, path, headers, body, true).await
+}
+
+/// Like [`request`] for a write that must not land twice (a playlist edit, a
+/// player command): the next host is only tried when this one could not be
+/// reached at all, never after a timeout or a 5xx that may have applied it.
+pub async fn request_once(
+    token: &str,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<Vec<u8>>,
+) -> Result<(StatusCode, bytes::Bytes), AppError> {
+    request_on(token, method, path, headers, body, false).await
+}
+
+async fn request_on(
+    token: &str,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<Vec<u8>>,
+    retry: bool,
+) -> Result<(StatusCode, bytes::Bytes), AppError> {
     let found = endpoints().await?;
     let mut last = AppError::Network("spotify listed no API host".into());
     for host in found.spclient.iter().take(3) {
@@ -122,7 +146,7 @@ pub async fn request(
             req = req.body(b.clone());
         }
         match req.send().await {
-            Ok(res) if transient(Some(res.status())) => {
+            Ok(res) if retry && transient(Some(res.status())) => {
                 last = AppError::Network(format!("{path}: {}", res.status()));
             }
             Ok(res) => {
@@ -133,7 +157,12 @@ pub async fn request(
                     .map_err(|e| AppError::Network(format!("{path}: {e}")))?;
                 return Ok((status, bytes));
             }
-            Err(e) => last = AppError::Network(format!("{path}: {e}")),
+            Err(e) => {
+                last = AppError::Network(format!("{path}: {e}"));
+                if !retry && !e.is_connect() {
+                    break;
+                }
+            }
         }
     }
     Err(last)
@@ -147,7 +176,21 @@ pub async fn fetch(
     headers: &[(&str, &str)],
     body: Option<Vec<u8>>,
 ) -> Result<bytes::Bytes, AppError> {
-    let (status, bytes) = request(token, method, path, headers, body).await?;
+    checked(path, request(token, method, path, headers, body).await?)
+}
+
+/// [`fetch`] for a write that must not land twice (see [`request_once`]).
+pub async fn fetch_once(
+    token: &str,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<Vec<u8>>,
+) -> Result<bytes::Bytes, AppError> {
+    checked(path, request_once(token, method, path, headers, body).await?)
+}
+
+fn checked(path: &str, (status, bytes): (StatusCode, bytes::Bytes)) -> Result<bytes::Bytes, AppError> {
     match status.as_u16() {
         200..=299 => Ok(bytes),
         401 | 403 => Err(AppError::Auth(format!("{path}: Spotify refused the sign-in ({status})"))),
