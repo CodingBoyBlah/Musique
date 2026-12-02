@@ -90,6 +90,7 @@ pub async fn reset() {
 /// does (the app's native grant, or librespot's saved credential through
 /// login5), then resolves, keys, streams, decrypts and decodes the track, seeks
 /// into it, and checks which APIs the bearer opens. Nothing is played aloud.
+/// `--episode [id]` does the same for podcast episodes (`probe_episode`).
 pub fn probe() -> i32 {
     let track = std::env::args()
         .skip_while(|a| a != "--native-probe")
@@ -117,6 +118,13 @@ pub fn probe() -> i32 {
     }
     if std::env::args().any(|a| a == "--jam") {
         return rt.block_on(probe_jam());
+    }
+    if std::env::args().any(|a| a == "--episode") {
+        let id = std::env::args()
+            .skip_while(|a| a != "--episode")
+            .nth(1)
+            .filter(|a| !a.starts_with("--"));
+        return rt.block_on(probe_episode(id));
     }
     rt.block_on(probe_engine(track))
 }
@@ -1096,6 +1104,187 @@ async fn probe_jam_host() -> i32 {
     let _ = put(false, &idle, 4).await;
     drop(socket);
     if ok && ended.is_ok() { 0 } else { 1 }
+}
+
+/// `--native-probe --episode [id]`: podcast episodes from Spotify's own audio.
+/// Finds one Spotify-hosted and one externally hosted episode through search
+/// (or takes `id`), says which path each takes, then opens, keys, decrypts and
+/// decodes its first seconds and a seek into it. Nothing is played aloud.
+async fn probe_episode(id: Option<String>) -> i32 {
+    let Some(app_data) = probe_app_data() else { return 12 };
+    let db_url = format!("sqlite:{}", app_data.join("spotify-client.db").display().to_string().replace('\\', "/"));
+    let Ok(pool) = sqlx::SqlitePool::connect(&db_url).await else { return 13 };
+    let auth_state = tokio::sync::RwLock::new(crate::auth::init_auth_state(&pool).await);
+    let bearer = match probe_bearer(&pool, &auth_state, &app_data).await {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[episode] no bearer: {e}");
+            return 3;
+        }
+    };
+    let kbps = bitrate(&pool).await;
+    eprintln!("[episode] bearer for {}, quality {kbps} kbps", bearer.username);
+
+    let picks: Vec<(String, &str)> = match id {
+        Some(id) => vec![(id, "given")],
+        None => {
+            let mut hosted = None;
+            let mut external = None;
+            let mut elsewhere: Option<String> = None;
+            // shows on Spotify's own hosting first, then ones from big outside hosts
+            for q in [
+                "the joe rogan experience",
+                "huberman lab",
+                "the diary of a ceo",
+                "the daily",
+                "npr news now",
+                "this american life",
+                "stuff you should know",
+                "radiolab",
+            ] {
+                if hosted.is_some() && external.is_some() {
+                    break;
+                }
+                // searchview takes no episode type: the show, then its latest
+                let uris = match webapi::search_uris(&bearer.token, q, "show", 1).await {
+                    Ok(shows) => match shows.first() {
+                        Some(show) => audio::show_episodes(&bearer.token, show).await.unwrap_or_default(),
+                        None => Vec::new(),
+                    },
+                    Err(e) => {
+                        eprintln!("[episode] search {q:?}: {e}");
+                        continue;
+                    }
+                };
+                let uris: Vec<String> = uris.into_iter().take(2).collect();
+                for uri in uris.into_iter().filter(|u| u.starts_with("spotify:episode:")) {
+                    match audio::resolve_episode(&bearer, &uri, kbps).await {
+                        Ok(Some(audio::EpisodeAudio::Spotify(r))) => {
+                            eprintln!("[episode] {q:?} {uri}: Spotify-hosted, format {} ({} kbps), {} ms", r.format, r.kbps(), r.duration_ms);
+                            hosted.get_or_insert(uri);
+                        }
+                        Ok(Some(audio::EpisodeAudio::External { url, duration_ms })) => {
+                            let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string));
+                            eprintln!("[episode] {q:?} {uri}: externally hosted on {host:?}, {duration_ms} ms");
+                            external.get_or_insert(uri);
+                        }
+                        Ok(None) => {
+                            eprintln!("[episode] {q:?} {uri}: no Spotify audio (feed fallback)");
+                            elsewhere.get_or_insert(uri);
+                        }
+                        Err(e) => eprintln!("[episode] {q:?} {uri}: metadata failed: {e}"),
+                    }
+                }
+            }
+            // what the feed fallback (and the episode page) looks an episode up
+            // by on a native sign-in
+            if let Some(uri) = hosted.as_ref().or(elsewhere.as_ref()) {
+                let url = format!("https://api.spotify.com/v1/episodes/{}", uri.rsplit(':').next().unwrap_or_default());
+                match webapi::get(&bearer.token, &url).await {
+                    Ok(v) => eprintln!(
+                        "[episode] fallback lookup {uri}: {:?} from {:?} by {:?}, {} ms, released {:?}",
+                        v["name"].as_str(),
+                        v["show"]["name"].as_str(),
+                        v["show"]["publisher"].as_str(),
+                        v["duration_ms"],
+                        v["release_date"].as_str()
+                    ),
+                    Err(e) => eprintln!("[episode] fallback lookup {uri}: {e}"),
+                }
+            }
+            let mut picks = Vec::new();
+            match hosted {
+                Some(u) => picks.push((u, "Spotify-hosted")),
+                None => eprintln!("[episode] found no Spotify-hosted episode"),
+            }
+            match external {
+                Some(u) => picks.push((u, "externally hosted")),
+                None => eprintln!("[episode] found no externally hosted episode"),
+            }
+            picks
+        }
+    };
+    if picks.is_empty() {
+        return 5;
+    }
+
+    let mut failed = 0;
+    for (uri, label) in picks {
+        let t = std::time::Instant::now();
+        let opened = match player::open_episode_with(&bearer, &uri, kbps).await {
+            Ok(Some(o)) => o,
+            Ok(None) => {
+                eprintln!("[episode] {label} {uri}: Spotify has no audio; the app would use the feed");
+                failed += 1;
+                continue;
+            }
+            Err(e) => {
+                eprintln!("[episode] {label} {uri}: open failed: {e}");
+                failed += 1;
+                continue;
+            }
+        };
+        eprintln!(
+            "[episode] {label} {uri}: {} - first chunk in {}ms, {} bytes, {} ms long",
+            opened.how,
+            t.elapsed().as_millis(),
+            opened.len,
+            opened.duration_ms
+        );
+        let duration_ms = opened.duration_ms;
+        let input = opened.input;
+        let report = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let (mut decoder, segments) = player::episode_decoder(input).map_err(|e| e.to_string())?;
+            let rate = decoder.sample_rate();
+            let channels = decoder.channels();
+            let mut rms = |n: usize| {
+                let mut sum = 0f64;
+                let mut got = 0usize;
+                for s in decoder.by_ref().take(n) {
+                    sum += (s as f64) * (s as f64);
+                    got += 1;
+                }
+                (got, (sum / got.max(1) as f64).sqrt())
+            };
+            let two_seconds = rate as usize * channels as usize * 2;
+            let (got, start_rms) = rms(two_seconds);
+            let seek_to = std::time::Duration::from_millis((duration_ms / 2).max(1000));
+            let t = std::time::Instant::now();
+            decoder.try_seek(seek_to).map_err(|e| format!("seek: {e}"))?;
+            let seek_ms = t.elapsed().as_millis();
+            let (got2, mid_rms) = {
+                let mut sum = 0f64;
+                let mut got = 0usize;
+                for s in decoder.by_ref().take(two_seconds) {
+                    sum += (s as f64) * (s as f64);
+                    got += 1;
+                }
+                (got, (sum / got.max(1) as f64).sqrt())
+            };
+            if got == 0 || start_rms == 0.0 {
+                return Err(format!("decoded {got} samples, all silent"));
+            }
+            Ok(format!(
+                "{rate}Hz x{channels}{}: decoded {got} samples from the start (rms {start_rms:.4}), seek to {}s in {seek_ms}ms, {got2} samples after (rms {mid_rms:.4})",
+                if segments.is_some() { " (fragmented mp4)" } else { "" },
+                seek_to.as_secs()
+            ))
+        })
+        .await;
+        match report {
+            Ok(Ok(r)) => eprintln!("[episode] {label}: {r}"),
+            Ok(Err(e)) => {
+                eprintln!("[episode] {label}: decode failed: {e}");
+                failed += 1;
+            }
+            Err(e) => {
+                eprintln!("[episode] {label}: decode task: {e}");
+                failed += 1;
+            }
+        }
+    }
+    eprintln!("[episode] {failed} failed");
+    if failed == 0 { 0 } else { 1 }
 }
 
 fn probe_app_data() -> Option<std::path::PathBuf> {

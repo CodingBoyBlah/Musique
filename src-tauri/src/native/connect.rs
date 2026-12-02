@@ -245,7 +245,7 @@ pub(super) fn state_body(who: &Identity, report: &Report, snap: &Snapshot, reaso
         .string(15, "Musique");
     let mut player = Msg::new().varint(1, now_ms()).double(9, 1.0);
     if let Some(id) = &snap.track {
-        let uri = format!("spotify:track:{id}");
+        let uri = item_uri(id);
         let queue = snap.queue.as_deref();
         // a lone song is its own context
         let context = queue.and_then(|q| q.context_uri.as_deref()).filter(|c| !c.is_empty()).unwrap_or(&uri);
@@ -293,13 +293,19 @@ pub(super) fn state_body(who: &Identity, report: &Report, snap: &Snapshot, reaso
         .into_vec()
 }
 
+/// A queue id's URI: an episode plays under its whole URI, a song under its
+/// bare id.
+fn item_uri(id: &str) -> String {
+    if id.starts_with("spotify:") { id.to_string() } else { format!("spotify:track:{id}") }
+}
+
 /// A connect-state `ProvidedTrack` (Sonora's `for_queue`): a queued song says
 /// so and, in a jam, who added it.
 fn provided(e: &QueueEntry, context: &str) -> Msg {
     let entry = |k: &str, v: &str| Msg::new().string(1, k).string(2, v);
     let queued = e.provider == "queue";
     let mut m = Msg::new()
-        .string(1, &format!("spotify:track:{}", e.id))
+        .string(1, &item_uri(&e.id))
         .string(2, &e.uid)
         .msg(3, entry("context_uri", context))
         .msg(3, entry("entity_uri", context));
@@ -1059,6 +1065,12 @@ async fn session(app: &AppHandle, poke: &Notify) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn episodes_publish_under_their_own_uri() {
+        assert_eq!(item_uri("4uLU6hMCjMI75M1A2tKUQC"), "spotify:track:4uLU6hMCjMI75M1A2tKUQC");
+        assert_eq!(item_uri("spotify:episode:6wD2Ym7vceIzpCUzKx1SUr"), "spotify:episode:6wD2Ym7vceIzpCUzKx1SUr");
+    }
 
     #[test]
     fn reads_a_transfer() {

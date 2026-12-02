@@ -1161,7 +1161,7 @@ fn yt_claim() -> u64 {
 /// across it would block every transport command for its duration.
 async fn yt_play(app: &AppHandle, id: &str, position_ms: u32) -> Result<(), AppError> {
     if let Some(episode_id) = id.strip_prefix("spotify:episode:") {
-        return yt_play_episode(app, id, episode_id, position_ms).await;
+        return yt_play_episode(app, id, episode_id, position_ms, false, None).await;
     }
     let ticket = yt_claim();
     ensure_yt(app).await?;
@@ -1204,20 +1204,42 @@ async fn yt_play(app: &AppHandle, id: &str, position_ms: u32) -> Result<(), AppE
     Ok(())
 }
 
+/// A native-engine episode Spotify has no playable audio for: the show's feed
+/// or YouTube Music, as before the engine played episodes itself. `ticket` is
+/// the native load's, so a newer native command still supersedes it; `paused`
+/// loads it held (a jam guest's handover), so the host's resume plays it.
+pub(crate) async fn episode_elsewhere(
+    app: &AppHandle,
+    id: &str,
+    position_ms: u32,
+    paused: bool,
+    ticket: u64,
+) -> Result<(), AppError> {
+    let episode_id = id.strip_prefix("spotify:episode:").unwrap_or(id);
+    yt_play_episode(app, id, episode_id, position_ms, paused, Some(ticket)).await
+}
+
 /// Play a podcast episode on the YouTube backend. Spotify only streams episodes
 /// to its own session, so the audio comes from the show's RSS feed (or YouTube
 /// Music) instead - see `episode_audio`. Episodes stream rather than download
-/// whole, so this starts on the first chunk.
+/// whole, so this starts on the first chunk. `paused` leaves it loaded but
+/// held; `native_ticket`: the native load this stands in for, which must also
+/// still be current.
 async fn yt_play_episode(
     app: &AppHandle,
     id: &str,
     episode_id: &str,
     position_ms: u32,
+    paused: bool,
+    native_ticket: Option<u64>,
 ) -> Result<(), AppError> {
     use rodio::Source;
 
     let ticket = yt_claim();
-    let current = || YT_REQUEST.load(Ordering::SeqCst) == ticket;
+    let current = || {
+        YT_REQUEST.load(Ordering::SeqCst) == ticket
+            && native_ticket.is_none_or(crate::native::player::is_current)
+    };
     ensure_yt(app).await?;
     {
         let yt = app.state::<AppState>().yt.clone();
@@ -1292,6 +1314,9 @@ async fn yt_play_episode(
     }
     if let Some(player) = guard.as_ref() {
         player.play_episode(id, source, clock, stream, started_at);
+        if paused {
+            player.pause()?;
+        }
     }
     Ok(())
 }
@@ -1925,12 +1950,9 @@ pub async fn play_track(app: AppHandle, id: String, context_uri: Option<String>)
     } else if let Some(soloist) = soloist(&app).await {
         soloist.play(&app, &crate::playback::track_uri(&id)?, 0).await?;
     } else if uses_native(&app).await {
-        // podcasts keep the feed/YouTube path; music is Spotify's own audio
-        if id.starts_with("spotify:episode:") {
-            yt_play(&app, &id, 0).await?;
-        } else {
-            crate::native::player::play(&app, &id, 0).await?;
-        }
+        // songs and episodes alike are Spotify's own audio (an episode it has
+        // none for falls back to the feed/YouTube path inside)
+        crate::native::player::play(&app, &id, 0).await?;
     } else if uses_youtube(&app).await {
         // A resolution failure here is a real, expected outcome (no acceptable
         // YouTube match). It propagates to the frontend as an error naming the
@@ -1986,11 +2008,7 @@ pub async fn retry_play_track(app: AppHandle, id: String, context_uri: Option<St
     if uses_native(&app).await {
         // a fresh access point, like librespot's fresh session
         crate::native::ap::reset().await;
-        return if id.starts_with("spotify:episode:") {
-            yt_play(&app, &id, 0).await
-        } else {
-            crate::native::player::play(&app, &id, 0).await
-        };
+        return crate::native::player::play(&app, &id, 0).await;
     }
     {
         // drop the wedged session so ensure_inner just builds a fresh one
@@ -2127,9 +2145,6 @@ pub async fn resume_or_play(
         return soloist.resume(&app).await;
     }
     if uses_native(&app).await {
-        if id.starts_with("spotify:episode:") {
-            return yt_play(&app, &id, position_ms).await;
-        }
         return crate::native::player::resume_or_play(&app, &id, position_ms).await;
     }
 
@@ -2245,8 +2260,8 @@ pub async fn seek_playback(app: AppHandle, position_ms: u32) -> Result<(), AppEr
         return soloist.seek(position_ms);
     }
     if uses_native(&app).await {
-        let episode = app.state::<AppState>().yt.lock().await.as_ref().is_some_and(|p| p.episode_stream().is_some());
-        return if episode { yt_seek(&app, position_ms).await } else { crate::native::player::seek(&app, position_ms).await };
+        // episodes too: it aims at the episode's own stream when one plays
+        return crate::native::player::seek(&app, position_ms).await;
     }
     if uses_youtube(&app).await {
         return yt_seek(&app, position_ms).await;
@@ -2281,13 +2296,8 @@ pub async fn preload_track(app: AppHandle, id: String) -> Result<(), AppError> {
     }
     if uses_native(&app).await {
         let app = app.clone();
-        tokio::spawn(async move {
-            if id.starts_with("spotify:episode:") {
-                yt_preload(&app, &id).await
-            } else {
-                crate::native::player::preload(&app, &id).await
-            }
-        });
+        // episodes stream from their first chunk: nothing worth preloading
+        tokio::spawn(async move { crate::native::player::preload(&app, &id).await });
         return Ok(());
     }
     if uses_youtube(&app).await {
@@ -2727,7 +2737,7 @@ pub async fn connect_set_repeat(app: AppHandle, context: bool, track: bool) -> R
 /// for itself). nothing to do on any other player
 #[tauri::command]
 pub async fn jam_load_paused(app: AppHandle, id: String, position_ms: u32) -> Result<(), AppError> {
-    if !uses_native(&app).await || id.starts_with("spotify:episode:") {
+    if !uses_native(&app).await {
         return Ok(());
     }
     crate::native::player::load(&app, &id, position_ms, true).await

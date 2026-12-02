@@ -2,6 +2,9 @@
 //!
 //! 1. extended-metadata (TRACK_V4) lists the track's audio files; the Ogg
 //!    Vorbis one at the chosen bitrate is picked, or a market alternative's.
+//!    A podcast episode (EPISODE_V4) is the same, keyed by the episode's gid
+//!    (librespot asks for its key no differently), unless its show is hosted
+//!    elsewhere: then the metadata carries the publisher's plain URL instead.
 //! 2. storage-resolve signs CDN URLs for that file. Mirrors are tried in order
 //!    until one answers: one regional edge returning HTTP 500 once killed all
 //!    playback on librespot (see the CDN fallthrough note), so a failing mirror
@@ -28,6 +31,10 @@ const METADATA: &str = "/extended-metadata/v0/extended-metadata";
 const STORAGE_RESOLVE: &str = "/storage-resolve/files/audio/interactive";
 /// `ExtensionKind::TRACK_V4`
 const TRACK_V4: u64 = 10;
+/// `ExtensionKind::SHOW_V4`
+const SHOW_V4: u64 = 11;
+/// `ExtensionKind::EPISODE_V4`
+const EPISODE_V4: u64 = 12;
 /// Spotify's header in front of the Ogg stream of every Vorbis file.
 pub const HEADER_LEN: u64 = 0xa7;
 /// Where in that header the track's ReplayGain (gain dB, peak) sits.
@@ -36,12 +43,13 @@ const AUDIO_IV: [u8; 16] = [
     0x72, 0xe0, 0x67, 0xfb, 0xdd, 0xcb, 0xcf, 0x77, 0xeb, 0xe8, 0xbc, 0x64, 0x3f, 0x63, 0x0d, 0x93,
 ];
 
-/// The track and file chosen for playback.
+/// The track (or episode) and file chosen for playback.
 #[derive(Clone, Debug)]
 pub struct Resolved {
     pub track:       [u8; 16],
     pub file:        [u8; 20],
-    /// Spotify's `AudioFile.Format`: 0/1/2 = Ogg Vorbis 96/160/320.
+    /// Spotify's `AudioFile.Format`: 0/1/2 = Ogg Vorbis 96/160/320, 3-6 = MP3
+    /// 256/320/160/96 (episodes only).
     pub format:      u64,
     pub duration_ms: u64,
 }
@@ -49,10 +57,24 @@ pub struct Resolved {
 impl Resolved {
     pub fn kbps(&self) -> u32 {
         match self.format {
-            0 => 96,
-            1 => 160,
+            0 | 6 => 96,
+            1 | 5 => 160,
+            3 => 256,
             _ => 320,
         }
+    }
+
+    pub fn is_vorbis(&self) -> bool {
+        self.format <= 2
+    }
+
+    /// Bytes in front of the audio: Spotify's header, on Vorbis files only.
+    pub fn header_len(&self) -> u64 {
+        if self.is_vorbis() { HEADER_LEN } else { 0 }
+    }
+
+    pub fn mime(&self) -> &'static str {
+        if self.is_vorbis() { "audio/ogg" } else { "audio/mpeg" }
     }
 
     pub fn file_hex(&self) -> String {
@@ -129,9 +151,15 @@ fn parse_track(data: &[u8]) -> Option<TrackMeta> {
 
 /// TRACK_V4 metadata for each URI, in request order (missing ones skipped).
 async fn track_metadata(token: &str, uris: &[String]) -> Result<Vec<TrackMeta>, AppError> {
+    Ok(extended(token, uris, TRACK_V4).await?.iter().filter_map(|v| parse_track(v)).collect())
+}
+
+/// The `kind` extension payload of each URI, in request order (missing ones
+/// skipped).
+async fn extended(token: &str, uris: &[String], kind: u64) -> Result<Vec<Vec<u8>>, AppError> {
     let mut request = Msg::new();
     for uri in uris {
-        request = request.msg(2, Msg::new().string(1, uri).msg(2, Msg::new().varint(1, TRACK_V4)));
+        request = request.msg(2, Msg::new().string(1, uri).msg(2, Msg::new().varint(1, kind)));
     }
     let body = spclient::fetch(
         token,
@@ -141,18 +169,16 @@ async fn track_metadata(token: &str, uris: &[String]) -> Result<Vec<TrackMeta>, 
         Some(request.into_vec()),
     )
     .await?;
-    let response = Fields::parse(&body).ok_or_else(|| AppError::Playback("unreadable track metadata".into()))?;
-    let mut found: Vec<(String, TrackMeta)> = Vec::new();
+    let response = Fields::parse(&body).ok_or_else(|| AppError::Playback("unreadable metadata".into()))?;
+    let mut found: Vec<(String, Vec<u8>)> = Vec::new();
     for group in response.all_bytes(2).into_iter().filter_map(Fields::parse) {
-        if group.varint(2) != Some(TRACK_V4) {
+        if group.varint(2) != Some(kind) {
             continue;
         }
         for entry in group.all_bytes(3).into_iter().filter_map(Fields::parse) {
             let Some(uri) = entry.string(2) else { continue };
             let Some(value) = entry.msg(3).and_then(|any| any.bytes(2)) else { continue };
-            if let Some(meta) = parse_track(value) {
-                found.push((uri.to_string(), meta));
-            }
+            found.push((uri.to_string(), value.to_vec()));
         }
     }
     Ok(uris
@@ -197,6 +223,98 @@ pub async fn resolve(bearer: &Bearer, id: &str, kbps: u32) -> Result<Resolved, A
         }
     }
     Err(AppError::Playback("This track isn't available to play".into()))
+}
+
+struct EpisodeMeta {
+    gid:          Option<[u8; 16]>,
+    duration_ms:  u64,
+    files:        Vec<(u64, [u8; 20])>,
+    /// The publisher's own file, for a show Spotify doesn't host.
+    external_url: Option<String>,
+}
+
+/// metadata.proto `Episode`: gid 1, duration 7, audio 12 (the same
+/// `AudioFile` a track has), external_url 83.
+fn parse_episode(data: &[u8]) -> Option<EpisodeMeta> {
+    let f = Fields::parse(data)?;
+    let files = f
+        .all_bytes(12)
+        .into_iter()
+        .filter_map(Fields::parse)
+        .filter_map(|file| {
+            let id = <[u8; 20]>::try_from(file.bytes(1)?).ok()?;
+            Some((file.varint(2).unwrap_or(u64::MAX), id))
+        })
+        .collect();
+    Some(EpisodeMeta {
+        gid: f.bytes(1).and_then(|g| <[u8; 16]>::try_from(g).ok()),
+        duration_ms: f.sint32(7).map_or(0, |d| d.max(0) as u64),
+        files,
+        external_url: f
+            .string(83)
+            .map(str::trim)
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+            .map(str::to_string),
+    })
+}
+
+/// Formats for an episode at `kbps`, best first: librespot's order, Vorbis
+/// then MP3 at each step, since most podcasts only come at 96.
+fn episode_preference(kbps: u32) -> [u64; 7] {
+    match kbps {
+        96 => [0, 6, 1, 5, 3, 2, 4],
+        160 => [1, 5, 0, 6, 3, 2, 4],
+        _ => [2, 4, 3, 1, 5, 0, 6],
+    }
+}
+
+/// Where an episode's audio comes from.
+#[derive(Clone, Debug)]
+pub enum EpisodeAudio {
+    /// Spotify's own file: keyed and decrypted like a track's.
+    Spotify(Resolved),
+    /// The publisher's file, plain over HTTP.
+    External { url: String, duration_ms: u64 },
+}
+
+/// Spotify's file when it has one, else the publisher's URL, else nothing.
+fn episode_path(meta: &EpisodeMeta, fallback_gid: [u8; 16], kbps: u32) -> Option<EpisodeAudio> {
+    let file = episode_preference(kbps)
+        .into_iter()
+        .find_map(|want| meta.files.iter().find(|(format, _)| *format == want).copied());
+    if let Some((format, file)) = file {
+        let track = meta.gid.unwrap_or(fallback_gid);
+        return Some(EpisodeAudio::Spotify(Resolved { track, file, format, duration_ms: meta.duration_ms }));
+    }
+    meta.external_url
+        .clone()
+        .map(|url| EpisodeAudio::External { url, duration_ms: meta.duration_ms })
+}
+
+/// How to play episode `id` at `kbps`. `Ok(None)`: Spotify has no audio for
+/// it, so it can only come from somewhere else (its RSS feed, YouTube).
+pub async fn resolve_episode(bearer: &Bearer, id: &str, kbps: u32) -> Result<Option<EpisodeAudio>, AppError> {
+    let gid = gid(id).ok_or_else(|| AppError::InvalidInput(format!("not a Spotify episode id: {id}")))?;
+    let uri = format!("spotify:episode:{}", base62(&gid));
+    let meta = extended(&bearer.token, std::slice::from_ref(&uri), EPISODE_V4)
+        .await?
+        .first()
+        .and_then(|v| parse_episode(v));
+    Ok(meta.and_then(|m| episode_path(&m, gid, kbps)))
+}
+
+/// A show's episode URIs as its metadata lists them (`Show.episode`, 70),
+/// for the probe.
+pub async fn show_episodes(token: &str, show_uri: &str) -> Result<Vec<String>, AppError> {
+    let shows = extended(token, &[show_uri.to_string()], SHOW_V4).await?;
+    let Some(show) = shows.first().and_then(|v| Fields::parse(v)) else { return Ok(Vec::new()) };
+    Ok(show
+        .all_bytes(70)
+        .into_iter()
+        .filter_map(Fields::parse)
+        .filter_map(|e| <[u8; 16]>::try_from(e.bytes(1)?).ok())
+        .map(|g| format!("spotify:episode:{}", base62(&g)))
+        .collect())
 }
 
 /// Signed CDN URLs for a file, best first.
@@ -256,11 +374,12 @@ pub struct Opened {
 /// Open the first CDN mirror that answers, starting the download.
 pub async fn open_stream(urls: &[String], key: [u8; 16], resolved: Resolved) -> Result<Opened, AppError> {
     let mut last = AppError::Playback("no CDN mirror".into());
+    let header = resolved.header_len();
     for url in urls {
         match remote::open(url, None).await {
-            Ok(opened) if opened.len > HEADER_LEN => {
-                let mut reader = Decrypted::new(opened.reader, key);
-                let replay_gain = reader.replay_gain();
+            Ok(opened) if opened.len > header => {
+                let mut reader = Decrypted::new(opened.reader, key, header);
+                let replay_gain = if resolved.is_vorbis() { reader.replay_gain() } else { None };
                 return Ok(Opened { reader, handle: opened.handle, resolved, replay_gain });
             }
             Ok(_) => last = AppError::Playback("the CDN sent an empty file".into()),
@@ -273,24 +392,26 @@ pub async fn open_stream(urls: &[String], key: [u8; 16], resolved: Resolved) -> 
     Err(last)
 }
 
-/// The file as plain Ogg: decrypted as it is read, Spotify's header hidden.
+/// The file as plain audio: decrypted as it is read, Spotify's header hidden.
 pub struct Decrypted {
     file:   RemoteFile,
     cipher: Cipher,
-    /// position in the Ogg stream (the file position minus the header)
+    /// bytes hidden in front (`HEADER_LEN` on Vorbis, 0 on an episode's MP3)
+    header: u64,
+    /// position in the audio stream (the file position minus the header)
     pos:    u64,
 }
 
 impl Decrypted {
-    fn new(file: RemoteFile, key: [u8; 16]) -> Self {
-        let mut d = Self { file, cipher: Cipher::new(&key.into(), &AUDIO_IV.into()), pos: 0 };
-        let _ = d.seek_raw(HEADER_LEN);
+    fn new(file: RemoteFile, key: [u8; 16], header: u64) -> Self {
+        let mut d = Self { file, cipher: Cipher::new(&key.into(), &AUDIO_IV.into()), header, pos: 0 };
+        let _ = d.seek_raw(header);
         d
     }
 
-    /// Length of the Ogg stream.
+    /// Length of the audio stream.
     pub fn len(&self) -> u64 {
-        self.file.len().saturating_sub(HEADER_LEN)
+        self.file.len().saturating_sub(self.header)
     }
 
     fn seek_raw(&mut self, at: u64) -> io::Result<()> {
@@ -299,15 +420,19 @@ impl Decrypted {
         Ok(())
     }
 
+    fn decrypt(&mut self, buf: &mut [u8]) {
+        self.cipher.apply_keystream(buf);
+    }
+
     /// The track's ReplayGain from Spotify's header, read before playback.
     fn replay_gain(&mut self) -> Option<(f32, f32)> {
         self.seek_raw(GAIN_OFFSET).ok()?;
         let mut v = [0u8; 8];
         let read = self.file.read_exact(&mut v);
         if read.is_ok() {
-            self.cipher.apply_keystream(&mut v);
+            self.decrypt(&mut v);
         }
-        self.seek_raw(HEADER_LEN + self.pos).ok()?;
+        self.seek_raw(self.header + self.pos).ok()?;
         read.ok()?;
         let gain = f32::from_le_bytes(v[..4].try_into().ok()?);
         let peak = f32::from_le_bytes(v[4..].try_into().ok()?);
@@ -318,7 +443,7 @@ impl Decrypted {
 impl Read for Decrypted {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.file.read(buf)?;
-        self.cipher.apply_keystream(&mut buf[..n]);
+        self.decrypt(&mut buf[..n]);
         self.pos += n as u64;
         Ok(n)
     }
@@ -336,7 +461,7 @@ impl Seek for Decrypted {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "seek before start"));
         }
         let next = next as u64;
-        self.seek_raw(HEADER_LEN + next)?;
+        self.seek_raw(self.header + next)?;
         self.pos = next;
         Ok(next)
     }
@@ -354,11 +479,12 @@ pub fn normalisation_gain(replay_gain: Option<(f32, f32)>) -> f32 {
     factor.clamp(0.5, 2.0)
 }
 
-/// Byte of the Ogg stream to fetch ahead of a seek to `position_ms`.
-pub fn byte_for(len: u64, duration_ms: u64, position_ms: u32) -> Option<u64> {
+/// Byte of the file to fetch ahead of a seek to `position_ms`, for an audio
+/// stream of `len` behind a `header` (Spotify's, on Vorbis only).
+pub fn byte_for(header: u64, len: u64, duration_ms: u64, position_ms: u32) -> Option<u64> {
     (duration_ms > 0).then(|| {
         let at = (len as u128 * position_ms as u128 / duration_ms as u128) as u64;
-        HEADER_LEN + at.saturating_sub(64 * 1024)
+        header + at.saturating_sub(64 * 1024)
     })
 }
 
@@ -389,6 +515,70 @@ mod tests {
         assert_eq!(pick(&meta, 96).unwrap().0, 1);
         let none = TrackMeta { files: vec![(8, [8; 20])], ..meta };
         assert!(pick(&none, 320).is_none());
+    }
+
+    fn episode_bytes(files: &[(u64, u8)], external: Option<&str>) -> Vec<u8> {
+        let mut m = Msg::new().bytes(1, &[7; 16]).string(2, "ep").varint(7, 2 * 60_000);
+        for (format, fill) in files {
+            m = m.msg(12, Msg::new().bytes(1, &[*fill; 20]).varint(2, *format));
+        }
+        if let Some(url) = external {
+            m = m.string(83, url);
+        }
+        m.into_vec()
+    }
+
+    #[test]
+    fn parses_an_episode() {
+        let meta = parse_episode(&episode_bytes(&[(0, 1), (6, 2)], Some(" https://cdn.example/ep.mp3 "))).unwrap();
+        assert_eq!(meta.gid, Some([7; 16]));
+        assert_eq!(meta.duration_ms, 60_000, "duration is a sint32");
+        assert_eq!(meta.files, vec![(0, [1; 20]), (6, [2; 20])]);
+        assert_eq!(meta.external_url.as_deref(), Some("https://cdn.example/ep.mp3"));
+        // not a URL: no external path
+        let odd = parse_episode(&episode_bytes(&[], Some("spotify:nothing"))).unwrap();
+        assert!(odd.external_url.is_none());
+    }
+
+    #[test]
+    fn episode_path_prefers_spotify_files_at_the_configured_bitrate() {
+        let meta = parse_episode(&episode_bytes(&[(0, 1), (1, 3), (6, 2)], Some("https://x/ep.mp3"))).unwrap();
+        let Some(EpisodeAudio::Spotify(r)) = episode_path(&meta, [9; 16], 160) else { panic!("spotify file") };
+        assert_eq!((r.format, r.track, r.file), (1, [7; 16], [3; 20]), "keyed by the episode's own gid");
+        assert!(r.is_vorbis());
+        assert_eq!((r.header_len(), r.mime(), r.kbps()), (HEADER_LEN, "audio/ogg", 160));
+        // 320 wanted, only 96 Vorbis and MP3 there: the best Vorbis still wins
+        let Some(EpisodeAudio::Spotify(r)) = episode_path(&meta, [9; 16], 320) else { panic!() };
+        assert_eq!(r.format, 1);
+        let mp3_only = parse_episode(&episode_bytes(&[(6, 2), (8, 4)], None)).unwrap();
+        let Some(EpisodeAudio::Spotify(r)) = episode_path(&mp3_only, [9; 16], 96) else { panic!() };
+        assert_eq!((r.format, r.header_len(), r.mime(), r.kbps()), (6, 0, "audio/mpeg", 96));
+    }
+
+    #[test]
+    fn episode_path_falls_back_to_the_publisher_then_to_nothing() {
+        let external = parse_episode(&episode_bytes(&[(8, 4)], Some("https://pub.example/a.mp3"))).unwrap();
+        match episode_path(&external, [9; 16], 320) {
+            Some(EpisodeAudio::External { url, duration_ms }) => {
+                assert_eq!((url.as_str(), duration_ms), ("https://pub.example/a.mp3", 60_000));
+            }
+            other => panic!("expected the publisher's file, got {other:?}"),
+        }
+        // AAC only (unplayable here) and no URL: the feed/YouTube path takes it
+        let none = parse_episode(&episode_bytes(&[(8, 4)], None)).unwrap();
+        assert!(episode_path(&none, [9; 16], 320).is_none());
+        // no gid in the metadata: the asked-for one keys it
+        let bare = EpisodeMeta { gid: None, duration_ms: 1, files: vec![(0, [1; 20])], external_url: None };
+        let Some(EpisodeAudio::Spotify(r)) = episode_path(&bare, [9; 16], 96) else { panic!() };
+        assert_eq!(r.track, [9; 16]);
+    }
+
+    #[test]
+    fn seek_bytes_skip_the_header_only_where_there_is_one() {
+        // half of a 1 MB stream, 64 KB early
+        assert_eq!(byte_for(HEADER_LEN, 1 << 20, 1000, 500), Some(HEADER_LEN + (1 << 19) - 65536));
+        assert_eq!(byte_for(0, 1 << 20, 1000, 500), Some((1 << 19) - 65536));
+        assert_eq!(byte_for(0, 1 << 20, 0, 500), None);
     }
 
     #[test]

@@ -53,6 +53,7 @@ pub fn set_username(name: &str) {
 const TRACK_V4: u64 = 10;
 const ALBUM_V4: u64 = 9;
 const ARTIST_V4: u64 = 8;
+const EPISODE_V4: u64 = 12;
 const COLLECTION_TYPE: &str = "application/vnd.collection-v2.spotify.proto";
 const API: &str = "https://api.spotify.com/v1";
 /// How long a library listing is reused across the pages of one sync.
@@ -400,6 +401,41 @@ async fn tracks(token: &str, track_ids: &[String]) -> Result<Vec<Value>, AppErro
         .iter()
         .filter_map(|u| found.get(u).and_then(|b| Fields::parse(b)).and_then(|f| track(&f)))
         .collect())
+}
+
+/// An `Episode` message (gid 1, name 2, duration 7, description 64,
+/// publish_time 66, cover 68, explicit 70, show 71: gid 1, name 2,
+/// publisher 66, cover 69) as a Web API episode. What the feed fallback and
+/// the episode page read.
+fn episode(f: &Fields) -> Option<Value> {
+    let id = id_of(f.bytes(1))?;
+    let release_date = f.msg(66).and_then(|d| {
+        let (y, m, day) = (d.sint32(1)?, d.sint32(2).unwrap_or(0), d.sint32(3).unwrap_or(0));
+        Some(if m > 0 && day > 0 { format!("{y:04}-{m:02}-{day:02}") } else { format!("{y:04}") })
+    });
+    let show = f.msg(71).and_then(|sh| {
+        let show_id = id_of(sh.bytes(1))?;
+        Some(json!({
+            "id": show_id,
+            "name": sh.string(2).unwrap_or_default(),
+            "publisher": sh.string(66).unwrap_or_default(),
+            "images": images(&sh, 0, 69),
+            "uri": format!("spotify:show:{show_id}"),
+            "type": "show",
+        }))
+    });
+    Some(json!({
+        "id": id,
+        "name": f.string(2).unwrap_or_default(),
+        "uri": format!("spotify:episode:{id}"),
+        "type": "episode",
+        "description": f.string(64),
+        "release_date": release_date,
+        "duration_ms": f.sint32(7).unwrap_or(0).max(0),
+        "explicit": f.varint(70) == Some(1),
+        "images": images(f, 0, 68),
+        "show": show,
+    }))
 }
 
 async fn albums_simple(token: &str, album_ids: &[String]) -> Result<Vec<Value>, AppError> {
@@ -827,6 +863,11 @@ async fn searchview(token: &str, q: &str, kind: &str, limit: usize) -> Result<Ve
             })
         })
         .collect())
+}
+
+/// The URIs searchview finds for `q` among `kind` (the episode probe).
+pub(super) async fn search_uris(token: &str, q: &str, kind: &str, limit: usize) -> Result<Vec<String>, AppError> {
+    Ok(searchview(token, q, kind, limit).await?.into_iter().map(|h| h.uri).collect())
 }
 
 fn uuid4() -> String {
@@ -1297,6 +1338,15 @@ pub async fn get(token: &str, raw_url: &str) -> Result<Value, AppError> {
             .next()
             .ok_or_else(|| AppError::NotFound(format!("track {id}"))),
         ["tracks"] => Ok(json!({ "tracks": tracks(token, &ids(&url, None)).await? })),
+        ["episodes", id] => {
+            let uri = format!("spotify:episode:{}", uri_id(id));
+            let found = extended(token, std::slice::from_ref(&uri), EPISODE_V4).await?;
+            found
+                .get(&uri)
+                .and_then(|b| Fields::parse(b))
+                .and_then(|f| episode(&f))
+                .ok_or_else(|| AppError::NotFound(format!("episode {id}")))
+        }
         ["search"] => search(token, &url).await,
         ["me", "player", "devices"] => Ok(super::connect::devices()),
         ["me", "player"] | ["me", "player", "currently-playing"] => remote_player(token).await,
@@ -1341,6 +1391,31 @@ pub async fn write(token: &str, method: &Method, raw_url: &str, body: Option<&Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn episode_reads_as_the_web_apis() {
+        let gid = super::super::audio::gid("6wD2Ym7vceIzpCUzKx1SUr").unwrap();
+        let show_gid = super::super::audio::gid("4rOoJ6Egrf8K2IrywzwOMk").unwrap();
+        let data = Msg::new()
+            .bytes(1, &gid)
+            .string(2, "#2590")
+            .varint(7, 2 * 9_238_868)
+            .string(64, "talk")
+            .msg(66, Msg::new().varint(1, 2 * 2026).varint(2, 2 * 12).varint(3, 2 * 2))
+            .varint(70, 1)
+            .msg(71, Msg::new().bytes(1, &show_gid).string(2, "The Joe Rogan Experience").string(66, "Joe Rogan"))
+            .into_vec();
+        let v = episode(&Fields::parse(&data).unwrap()).unwrap();
+        assert_eq!(v["id"], "6wD2Ym7vceIzpCUzKx1SUr");
+        assert_eq!(v["duration_ms"], 9_238_868);
+        assert_eq!(v["release_date"], "2026-12-02");
+        assert_eq!(v["explicit"], true);
+        assert_eq!(v["show"]["id"], "4rOoJ6Egrf8K2IrywzwOMk");
+        assert_eq!(v["show"]["publisher"], "Joe Rogan");
+        // what the episode page and the feed fallback decode it with
+        let item = crate::commands::podcasts::episode_from(&v, None).unwrap();
+        assert_eq!(item.show_name.as_deref(), Some("The Joe Rogan Experience"));
+    }
 
     #[test]
     fn playlist_changes_match_sonoras_layout() {
