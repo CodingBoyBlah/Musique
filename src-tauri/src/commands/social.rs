@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::{errors::AppError, internal::spclient};
 
@@ -223,11 +223,80 @@ fn safe_segment(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+fn request_body(method: &reqwest::Method, body: Option<Value>) -> Option<String> {
+    match (method, body) {
+        (_, Some(b)) => Some(b.to_string()),
+        (&reqwest::Method::GET, None) => None,
+        (_, None) => Some("{}".to_string()),
+    }
+}
+
+/// social-connect on the native engine: its desktop bearer and the dealer
+/// connection its Connect device is announced on (Sonora sends the id under
+/// both header spellings). Writes go once: a join or a guest command must
+/// never land twice.
+pub(crate) async fn native_social(
+    token: &str,
+    connection: &str,
+    method: reqwest::Method,
+    endpoint: &str,
+    body: Option<Value>,
+) -> Result<Value, AppError> {
+    let mut headers = vec![("Content-Type", "application/json"), ("Accept", "application/json")];
+    if !connection.is_empty() {
+        headers.extend([("X-Spotify-Connection-Id", connection), ("Spotify-Connection-Id", connection)]);
+    }
+    let body = request_body(&method, body).map(String::into_bytes);
+    let (status, bytes) = if method == reqwest::Method::GET {
+        crate::native::spclient::request(token, method, endpoint, &headers, body).await?
+    } else {
+        crate::native::spclient::request_once(token, method, endpoint, &headers, body).await?
+    };
+    let path = endpoint.split('?').next().unwrap_or(endpoint);
+    match status.as_u16() {
+        200..=299 => {}
+        401 | 403 => return Err(AppError::Auth(format!("{path}: Spotify refused the sign-in ({status})"))),
+        404 => return Err(AppError::NotFound(format!("{path}: {status}"))),
+        _ => {
+            return Err(AppError::Network(format!(
+                "{path}: {status} {}",
+                String::from_utf8_lossy(&bytes[..bytes.len().min(200)])
+            )))
+        }
+    }
+    if bytes.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&bytes).map_err(|e| AppError::Network(format!("decode {path}: {e}")))
+}
+
+async fn native_engine(app: &AppHandle) -> bool {
+    let pool = app.state::<crate::state::AppState>().db.clone();
+    crate::native::chosen(&pool).await
+}
+
+/// The native engine's Connect device, while it is announced. A jam plays on
+/// a device, so without one there is nothing to join with.
+fn native_link() -> Result<crate::native::connect::Link, AppError> {
+    crate::native::connect::link().ok_or_else(|| {
+        AppError::InvalidInput(
+            "Jam needs this app listed as a Spotify device. Turn on \"Show as a Spotify Connect device\" in Settings.".into(),
+        )
+    })
+}
+
 /// a social-connect call the way the official client makes it: bound to this
 /// connect device's dealer connection, and never a bodyless POST (the google
 /// frontend in front of spclient answers those with 411 before spotify sees
 /// them)
 async fn social_connect(app: &AppHandle, method: reqwest::Method, endpoint: &str, body: Option<Value>) -> Result<Value, AppError> {
+    if native_engine(app).await {
+        // calls that need the device ask for it (local_device); the rest, a
+        // leave, go out on the bearer alone while it is down
+        let connection = crate::native::connect::link().map(|l| l.connection).unwrap_or_default();
+        let bearer = crate::native::token::bearer(app).await?;
+        return native_social(&bearer.token, &connection, method, endpoint, body).await;
+    }
     let session = spclient::session(app).await?;
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(reqwest::header::CONTENT_TYPE, reqwest::header::HeaderValue::from_static("application/json"));
@@ -236,11 +305,7 @@ async fn social_connect(app: &AppHandle, method: reqwest::Method, endpoint: &str
             headers.insert("Spotify-Connection-Id", id);
         }
     }
-    let body = match (&method, body) {
-        (_, Some(b)) => Some(b.to_string()),
-        (&reqwest::Method::GET, None) => None,
-        (_, None) => Some("{}".to_string()),
-    };
+    let body = request_body(&method, body);
     let bytes = session
         .spclient()
         .request_as_json(&method, endpoint, Some(headers), body.as_deref())
@@ -269,6 +334,9 @@ async fn first_ok(app: &AppHandle, calls: &[(reqwest::Method, String)]) -> Resul
 }
 
 async fn local_device(app: &AppHandle) -> Result<String, AppError> {
+    if native_engine(app).await {
+        return Ok(native_link()?.device);
+    }
     Ok(spclient::session(app).await?.device_id().to_string())
 }
 
@@ -342,6 +410,8 @@ pub async fn get_jam(app: AppHandle) -> Result<Option<JamSession>, AppError> {
     if crate::apple::is_active() {
         return Ok(None);
     }
+    // on the native engine this fails while its device isn't announced (a
+    // reconnect, say): the caller keeps what it knew rather than leaving
     let device = local_device(&app).await?;
     match social_connect(
         &app,
@@ -360,6 +430,9 @@ pub async fn get_jam(app: AppHandle) -> Result<Option<JamSession>, AppError> {
 /// start a jam hosted on this device (or return the one already running)
 #[tauri::command]
 pub async fn start_jam(app: AppHandle) -> Result<JamSession, AppError> {
+    // on the native engine the jam reads its queue from this device's
+    // connect state (prev/next_tracks, published from the app's queue), and
+    // guests' edits come back to it as connect commands
     let device = local_device(&app).await?;
     let v = social_connect(
         &app,
@@ -398,8 +471,11 @@ pub async fn leave_jam(app: AppHandle, session_id: String, is_host: bool) -> Res
     if !safe_segment(&session_id) {
         return Err(AppError::InvalidInput("bad session id".into()));
     }
-    let device = local_device(&app).await?;
-    let calls = if is_host {
+    // leaving needs no device: it has to work while the native one is down
+    // (a reconnect, the Connect switch turned off mid-jam)
+    crate::native::connect::hold(false);
+    let device = local_device(&app).await.ok();
+    let mut calls = if is_host {
         vec![
             (reqwest::Method::DELETE, format!("/social-connect/v3/sessions/{session_id}")),
             (reqwest::Method::DELETE, format!("/social-connect/v2/sessions/{session_id}")),
@@ -408,9 +484,11 @@ pub async fn leave_jam(app: AppHandle, session_id: String, is_host: bool) -> Res
         vec![
             (reqwest::Method::POST, format!("/social-connect/v3/sessions/{session_id}/leave")),
             (reqwest::Method::POST, format!("/social-connect/v2/sessions/{session_id}/leave")),
-            (reqwest::Method::POST, format!("/social-connect/v2/sessions/leave?local_device_id={device}")),
         ]
     };
+    if let (false, Some(device)) = (is_host, device) {
+        calls.push((reqwest::Method::POST, format!("/social-connect/v2/sessions/leave?local_device_id={device}")));
+    }
     first_ok(&app, &calls).await?;
     Ok(())
 }

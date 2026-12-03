@@ -441,3 +441,66 @@
 @media (prefers-reduced-motion: reduce) {
   .sign-in-apple-waiting svg { animation: none; }
 }
+
+/* One-tab sign-in: the native engine's switch, under the caption. */
+.sign-in-engine {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  align-self: center;
+  margin-top: 14px;
+  padding: 4px 2px;
+  border: 0;
+  background: none;
+  color: var(--color-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.sign-in-engine:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.sign-in-engine:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+.sign-in-engine-note {
+  color: var(--color-text-dim);
+  font-weight: 500;
+}
+.sign-in-engine-track {
+  position: relative;
+  width: 26px;
+  height: 15px;
+  flex: none;
+  border-radius: 999px;
+  background: var(--color-surface-2);
+  box-shadow: inset 0 0 0 1px var(--color-border);
+  transition: background-color 160ms ease-out;
+}
+.sign-in-engine-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--color-text-hi);
+  transition: transform 160ms ease-out;
+}
+.sign-in-engine[aria-checked="true"] .sign-in-engine-track {
+  background: var(--color-accent);
+  box-shadow: none;
+}
+.sign-in-engine[aria-checked="true"] .sign-in-engine-thumb {
+  transform: translateX(11px);
+}
+@media (prefers-reduced-motion: reduce) {
+  .sign-in-engine-track,
+  .sign-in-engine-thumb {
+    transition: none;
+  }
+}

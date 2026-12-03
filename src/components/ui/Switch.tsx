@@ -6,10 +6,13 @@ export function Switch({
   checked,
   onChange,
   label,
+  disabled = false,
 }: {
   checked: boolean;
   onChange: (v: boolean) => void;
   label?: string;
+  /** Shown but not usable (with the reason given beside it). */
+  disabled?: boolean;
 }) {
   return (
     <button
@@ -17,6 +20,7 @@ export function Switch({
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      disabled={disabled}
       onClick={() => onChange(!checked)}
       className="switch"
       style={{
@@ -24,7 +28,8 @@ export function Switch({
         height: 24,
         borderRadius: 99,
         border: "none",
-        cursor: "pointer",
+        cursor: disabled ? "default" : "pointer",
+        opacity: disabled ? 0.45 : 1,
         padding: 2,
         display: "flex",
         alignItems: "center",

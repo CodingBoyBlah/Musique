@@ -6,7 +6,8 @@ import type { ConnectState } from "../api/playback";
 import { useJamStore } from "../store/jam.store";
 import { useAuthStore } from "../store/auth.store";
 import { toast } from "../store/toast.store";
-import { applyConnectState, leftJam, refreshConnectState } from "../lib/jam";
+import { applyConnectState, leftJam, refreshConnectState, setJamEngine } from "../lib/jam";
+import { usePlaybackBackend } from "./usePlaybackBackend";
 
 function hostName(s: JamSession | null): string {
   return s?.members.find((m) => m.is_host)?.name ?? "The host";
@@ -43,6 +44,9 @@ export async function refreshJam(): Promise<JamSession | null> {
    this device's connect state. mounted once, while signed in. */
 export function useJamSync(enabled: boolean) {
   const qc = useQueryClient();
+  // the native engine has no spirc: lib/jam.ts keeps its jam from the device's commands
+  const native = usePlaybackBackend().data?.active === "native";
+  useEffect(() => setJamEngine(native), [native]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -89,6 +93,7 @@ export function useJamSync(enabled: boolean) {
       }),
     );
 
+    // spirc's own reports (librespot only; the native engine never sends them)
     keep(listen<ConnectState>("connect:state", (e) => {
       if (!gone && useAuthStore.getState().loggedIn) applyConnectState(e.payload);
     }));

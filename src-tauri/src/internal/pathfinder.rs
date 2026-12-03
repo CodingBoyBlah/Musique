@@ -162,7 +162,8 @@ async fn post(token: &str, client_token: Option<&str>, op: &str, hash: &str, var
         .header("spotify-app-version", APP_VERSION)
         .header("accept", "application/json")
         .json(&body);
-    if let Some(ct) = client_token {
+    // the native engine's first-party bearer needs no client-token
+    if let Some(ct) = client_token.filter(|ct| !ct.is_empty()) {
         req = req.header("client-token", ct);
     }
     let resp = req.send().await?;

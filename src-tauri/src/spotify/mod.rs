@@ -163,6 +163,12 @@ pub(crate) async fn spotify_get<T: serde::de::DeserializeOwned>(
     token: &str,
     url:   &str,
 ) -> Result<T, AppError> {
+    // a native sign-in's token is refused by api.spotify.com (rate-limited
+    // client id); Spotify's own APIs answer instead, in the same shape
+    if crate::native::webapi::active() && url.starts_with("https://api.spotify.com/") {
+        let value = crate::native::webapi::get(token, url).await?;
+        return serde_json::from_value(value).map_err(|e| AppError::Network(format!("decode {url}: {e}")));
+    }
     let mut url = url.to_string();
     #[cfg(test)]
     if let Ok(base) = TEST_API_BASE.try_with(Clone::clone) {
@@ -214,6 +220,9 @@ pub(crate) async fn spotify_write(
     method: reqwest::Method,
     url:    &str,
 ) -> Result<(), AppError> {
+    if crate::native::webapi::active() && url.starts_with("https://api.spotify.com/") {
+        return crate::native::webapi::write(token, &method, url, None).await.map(drop);
+    }
     let resp = send_request(
         token,
         crate::http::client()
@@ -239,6 +248,9 @@ pub(crate) async fn spotify_write_json(
     url:    &str,
     body:   serde_json::Value,
 ) -> Result<serde_json::Value, AppError> {
+    if crate::native::webapi::active() && url.starts_with("https://api.spotify.com/") {
+        return crate::native::webapi::write(token, &method, url, Some(&body)).await;
+    }
     let resp = send_request(
         token,
         crate::http::client()

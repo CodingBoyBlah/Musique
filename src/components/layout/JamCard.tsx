@@ -74,9 +74,10 @@ export function JamCard() {
   const qc = useQueryClient();
   const jam = useJamStore((s) => s.session);
   const { data: backend } = usePlaybackBackend();
-  // jams stream through the built-in spotify player (spirc). neither youtube
-  // nor soloist, a separate program, can carry one
-  const spotifyAudio = !backend || backend.active === "spotify";
+  // jams stream through a spotify connect player: librespot's spirc, or the
+  // native engine's device. neither youtube nor soloist, a separate program,
+  // can carry one
+  const spotifyAudio = !backend || backend.active === "spotify" || backend.active === "native";
 
   const [busy, setBusy] = useState(false);
   const [joining, setJoining] = useState(false);
@@ -216,9 +217,13 @@ export function JamCard() {
             disabled={busy}
             onClick={() =>
               run(async () => {
-                await leaveJam(jam.session_id, jam.is_host);
-                await leftJam(jam.is_host);
-                qc.setQueryData(["jam"], null);
+                // out here even if spotify couldn't be told: never stuck in a jam
+                try {
+                  await leaveJam(jam.session_id, jam.is_host);
+                } finally {
+                  await leftJam(jam.is_host);
+                  qc.setQueryData(["jam"], null);
+                }
               }, jam.is_host ? "Couldn't end the Jam" : "Couldn't leave the Jam")
             }
             style={{ height: 30, fontSize: 12.5 }}

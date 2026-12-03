@@ -1,6 +1,6 @@
 use std::sync::atomic::Ordering;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
@@ -98,6 +98,13 @@ async fn ensure_inner_with(app: &AppHandle, interactive: bool) -> Result<(), App
     let playback = s.playback.clone();
     let media_tx = s.media_tx.clone();
     drop(s);
+    // The native engine replaces librespot outright: no session, no Spirc, no
+    // second Connect device. Whatever asks for one gets this instead.
+    if crate::native::chosen(&db).await {
+        return Err(AppError::Playback(
+            "the native Spotify engine is active; librespot stays off".into(),
+        ));
+    }
 
     let mut guard = playback.lock().await;
     // rebuild when theres no session yet OR the existing one went invalid
@@ -891,6 +898,8 @@ pub enum Backend {
     Soloist,
     /// Apple Music Widevine/CENC local playback (see `crate::apple::playback`).
     Apple,
+    /// The native Spotify engine: no librespot (see `crate::native`).
+    Native,
 }
 
 async fn setting_value(pool: &sqlx::SqlitePool, key: &str) -> Option<String> {
@@ -932,6 +941,7 @@ async fn backend(pool: &sqlx::SqlitePool) -> Backend {
     }
     match setting_value(pool, "playback_backend").await.as_deref() {
         Some("youtube") => Backend::YouTube,
+        Some("native") => Backend::Native,
         // Once chosen, playback never quietly falls back to the built-in
         // player: a Soloist that is not ready says so instead
         Some("soloist") if crate::soloist::install::supported() => Backend::Soloist,
@@ -977,9 +987,12 @@ pub(crate) async fn silence(app: &AppHandle, which: Backend) {
                 }
             }
         }
-        Backend::YouTube | Backend::Apple => {
+        Backend::YouTube | Backend::Apple | Backend::Native => {
             if which == Backend::Apple {
                 crate::apple::playback::claim();
+            }
+            if which == Backend::Native {
+                crate::native::player::claim();
             }
             let yt = app.state::<AppState>().yt.clone();
             let guard = yt.lock().await;
@@ -1012,7 +1025,7 @@ async fn backend_playing(app: &AppHandle, which: Backend) -> bool {
             let guard = playback.lock().await;
             guard.as_ref().is_some_and(|inner| inner.is_playing())
         }
-        Backend::YouTube | Backend::Apple => {
+        Backend::YouTube | Backend::Apple | Backend::Native => {
             let yt = app.state::<AppState>().yt.clone();
             let guard = yt.lock().await;
             guard.as_ref().is_some_and(|player| player.is_playing())
@@ -1024,6 +1037,17 @@ async fn backend_playing(app: &AppHandle, which: Backend) -> bool {
 async fn uses_youtube(app: &AppHandle) -> bool {
     let pool = app.state::<AppState>().db.clone();
     backend(&pool).await == Backend::YouTube
+}
+
+/// Whether the native Spotify engine plays (see `crate::native`).
+async fn uses_native(app: &AppHandle) -> bool {
+    let pool = app.state::<AppState>().db.clone();
+    backend(&pool).await == Backend::Native
+}
+
+/// The app's local player (Apple Music, YouTube and the native engine share it).
+pub(crate) async fn ensure_local_player(app: &AppHandle) -> Result<(), AppError> {
+    ensure_yt(app).await
 }
 
 /// Build the YouTube audio backend if it does not exist yet.
@@ -1137,7 +1161,7 @@ fn yt_claim() -> u64 {
 /// across it would block every transport command for its duration.
 async fn yt_play(app: &AppHandle, id: &str, position_ms: u32) -> Result<(), AppError> {
     if let Some(episode_id) = id.strip_prefix("spotify:episode:") {
-        return yt_play_episode(app, id, episode_id, position_ms).await;
+        return yt_play_episode(app, id, episode_id, position_ms, false, None).await;
     }
     let ticket = yt_claim();
     ensure_yt(app).await?;
@@ -1180,20 +1204,42 @@ async fn yt_play(app: &AppHandle, id: &str, position_ms: u32) -> Result<(), AppE
     Ok(())
 }
 
+/// A native-engine episode Spotify has no playable audio for: the show's feed
+/// or YouTube Music, as before the engine played episodes itself. `ticket` is
+/// the native load's, so a newer native command still supersedes it; `paused`
+/// loads it held (a jam guest's handover), so the host's resume plays it.
+pub(crate) async fn episode_elsewhere(
+    app: &AppHandle,
+    id: &str,
+    position_ms: u32,
+    paused: bool,
+    ticket: u64,
+) -> Result<(), AppError> {
+    let episode_id = id.strip_prefix("spotify:episode:").unwrap_or(id);
+    yt_play_episode(app, id, episode_id, position_ms, paused, Some(ticket)).await
+}
+
 /// Play a podcast episode on the YouTube backend. Spotify only streams episodes
 /// to its own session, so the audio comes from the show's RSS feed (or YouTube
 /// Music) instead - see `episode_audio`. Episodes stream rather than download
-/// whole, so this starts on the first chunk.
+/// whole, so this starts on the first chunk. `paused` leaves it loaded but
+/// held; `native_ticket`: the native load this stands in for, which must also
+/// still be current.
 async fn yt_play_episode(
     app: &AppHandle,
     id: &str,
     episode_id: &str,
     position_ms: u32,
+    paused: bool,
+    native_ticket: Option<u64>,
 ) -> Result<(), AppError> {
     use rodio::Source;
 
     let ticket = yt_claim();
-    let current = || YT_REQUEST.load(Ordering::SeqCst) == ticket;
+    let current = || {
+        YT_REQUEST.load(Ordering::SeqCst) == ticket
+            && native_ticket.is_none_or(crate::native::player::is_current)
+    };
     ensure_yt(app).await?;
     {
         let yt = app.state::<AppState>().yt.clone();
@@ -1268,6 +1314,9 @@ async fn yt_play_episode(
     }
     if let Some(player) = guard.as_ref() {
         player.play_episode(id, source, clock, stream, started_at);
+        if paused {
+            player.pause()?;
+        }
     }
     Ok(())
 }
@@ -1520,6 +1569,12 @@ pub struct BackendState {
     pub spotify_available: bool,
     /// Whether Spotify publishes Soloist for this computer.
     pub soloist_supported: bool,
+    /// Whether the signed-in account came in through the native (one-tab)
+    /// sign-in, whose token only the native engine and librespot can use.
+    pub native_grant: bool,
+    /// Whether the native engine can play without another sign-in: a native
+    /// grant, or librespot's saved credential to carry over.
+    pub native_ready: bool,
 }
 
 #[tauri::command]
@@ -1538,17 +1593,81 @@ pub async fn get_playback_backend(app: AppHandle) -> Result<BackendState, AppErr
             Backend::Soloist => "soloist".into(),
             Backend::YouTube => "youtube".into(),
             Backend::Apple   => "apple".into(),
+            Backend::Native  => "native".into(),
         },
         engine: match backend {
             Backend::Spotify => "librespot".into(),
             Backend::Soloist => "soloist".into(),
             Backend::YouTube => "youtube".into(),
             Backend::Apple   => "apple".into(),
+            Backend::Native  => "native".into(),
         },
         product:           setting_value(&pool, "spotify_product").await,
         spotify_available: spotify_available(&pool).await,
         soloist_supported: crate::soloist::install::supported(),
+        native_grant:      crate::native::native_grant(&pool).await,
+        native_ready:      {
+            let auth = app.state::<AppState>().auth.clone();
+            let app_data = app.path().app_data_dir().unwrap_or_default();
+            crate::native::token::available(&pool, &auth, &app_data).await
+        },
     })
+}
+
+/// "Show as a Spotify Connect device", and whether it can be changed.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConnectDeviceState {
+    /// What the listener chose (the native engine follows it).
+    pub enabled: bool,
+    /// Whether this computer is listed right now under the current player.
+    pub shown:   bool,
+    /// Why the switch can't be used, when it can't: `"soloist"` (Soloist is
+    /// Spotify's own player and lists itself) or `"librespot"` (librespot
+    /// always registers through Spirc).
+    pub locked:  Option<String>,
+}
+
+/// Why the switch can't be used under `b`, if it can't.
+fn connect_lock(b: Backend) -> Option<&'static str> {
+    match b {
+        Backend::Native => None,
+        Backend::Soloist => Some("soloist"),
+        Backend::Spotify => Some("librespot"),
+        Backend::YouTube | Backend::Apple => Some("unavailable"),
+    }
+}
+
+async fn connect_device_state(pool: &sqlx::SqlitePool) -> ConnectDeviceState {
+    let enabled = crate::native::connect_wanted(pool).await;
+    let b = backend(pool).await;
+    let shown = match b {
+        Backend::Native => enabled,
+        Backend::Spotify => true,
+        _ => false,
+    };
+    ConnectDeviceState { enabled, shown, locked: connect_lock(b).map(str::to_string) }
+}
+
+#[tauri::command]
+pub async fn get_connect_device(app: AppHandle) -> Result<ConnectDeviceState, AppError> {
+    let pool = app.state::<AppState>().db.clone();
+    Ok(connect_device_state(&pool).await)
+}
+
+/// Turn "Show as a Spotify Connect device" on or off. Refused while Soloist
+/// plays: Soloist is Spotify's own player and registers this computer itself,
+/// and a second device for the same speakers would only half work.
+#[tauri::command]
+pub async fn set_connect_device(app: AppHandle, enabled: bool) -> Result<ConnectDeviceState, AppError> {
+    let pool = app.state::<AppState>().db.clone();
+    if connect_lock(backend(&pool).await) == Some("soloist") {
+        return Err(AppError::InvalidInput(
+            "Soloist already appears as this computer's Spotify Connect device".into(),
+        ));
+    }
+    save_setting(&pool, crate::native::CONNECT_KEY, if enabled { "1" } else { "0" }).await?;
+    crate::native::connect::apply(&app).await;
+    Ok(connect_device_state(&pool).await)
 }
 
 /// Choose the audio backend: "spotify", "soloist" or "youtube".
@@ -1567,9 +1686,9 @@ pub(crate) async fn switch_backend(app: &AppHandle, mode: &str) -> Result<(), Ap
             "Apple Music uses its own playback backend".into(),
         ));
     }
-    if !matches!(mode, "spotify" | "soloist" | "youtube") {
+    if !matches!(mode, "spotify" | "soloist" | "youtube" | "native") {
         return Err(AppError::InvalidInput(format!(
-            "unknown playback backend {mode:?}; expected spotify, soloist or youtube"
+            "unknown playback backend {mode:?}; expected spotify, native, soloist or youtube"
         )));
     }
     let state = app.state::<AppState>();
@@ -1622,7 +1741,23 @@ pub(crate) async fn switch_backend(app: &AppHandle, mode: &str) -> Result<(), Ap
         if previous == Backend::Soloist {
             soloist.stop().await;
         }
+        if next == Backend::Native {
+            // librespot's session goes: its Spirc would otherwise stay listed
+            // as a second "Musique" device beside the native one
+            let playback = app.state::<AppState>().playback.clone();
+            let inner = playback.lock().await.take();
+            if let Some(inner) = inner {
+                let _ = inner.pause();
+                inner.shutdown().await;
+            }
+        }
+        if previous == Backend::Native {
+            crate::native::connect::stop().await;
+            crate::native::player::clear_prepared();
+        }
     }
+    // the native engine's Connect device follows the choice and the setting
+    crate::native::connect::apply(app).await;
     if next == Backend::Soloist && !soloist.is_running() {
         soloist.start(app.clone(), None).await;
     }
@@ -1814,6 +1949,10 @@ pub async fn play_track(app: AppHandle, id: String, context_uri: Option<String>)
         apple_play(&app, &id, 0).await?;
     } else if let Some(soloist) = soloist(&app).await {
         soloist.play(&app, &crate::playback::track_uri(&id)?, 0).await?;
+    } else if uses_native(&app).await {
+        // songs and episodes alike are Spotify's own audio (an episode it has
+        // none for falls back to the feed/YouTube path inside)
+        crate::native::player::play(&app, &id, 0).await?;
     } else if uses_youtube(&app).await {
         // A resolution failure here is a real, expected outcome (no acceptable
         // YouTube match). It propagates to the frontend as an error naming the
@@ -1866,6 +2005,11 @@ pub async fn retry_play_track(app: AppHandle, id: String, context_uri: Option<St
         // Soloist keeps its own session; there is nothing of ours to rebuild
         return soloist.play(&app, &crate::playback::track_uri(&id)?, 0).await;
     }
+    if uses_native(&app).await {
+        // a fresh access point, like librespot's fresh session
+        crate::native::ap::reset().await;
+        return crate::native::player::play(&app, &id, 0).await;
+    }
     {
         // drop the wedged session so ensure_inner just builds a fresh one
         let playback = app.state::<AppState>().playback.clone();
@@ -1892,6 +2036,10 @@ pub async fn pause_playback(app: AppHandle) -> Result<(), AppError> {
     }
     if let Some(soloist) = soloist(&app).await {
         return soloist.pause();
+    }
+    if uses_native(&app).await {
+        yt_claim();
+        return crate::native::player::pause(&app).await;
     }
     if uses_youtube(&app).await {
         // cancels a load still downloading, so it can't start audio after this
@@ -1922,6 +2070,9 @@ pub async fn resume_playback(app: AppHandle) -> Result<(), AppError> {
         // un-pauses a loaded track, or starts the app's track again from
         // where it was (from the top once it played to its end)
         return soloist.resume(&app).await;
+    }
+    if uses_native(&app).await {
+        return crate::native::player::resume(&app).await;
     }
     if uses_youtube(&app).await {
         // After end-of-track the decoder queue is drained, so there is nothing
@@ -1992,6 +2143,9 @@ pub async fn resume_or_play(
             soloist.seek(position_ms)?;
         }
         return soloist.resume(&app).await;
+    }
+    if uses_native(&app).await {
+        return crate::native::player::resume_or_play(&app, &id, position_ms).await;
     }
 
     if uses_youtube(&app).await {
@@ -2069,6 +2223,9 @@ pub async fn stop_playback(app: AppHandle) -> Result<(), AppError> {
     if let Some(soloist) = soloist(&app).await {
         return soloist.pause();
     }
+    if uses_native(&app).await {
+        return crate::native::player::pause(&app).await;
+    }
     if uses_youtube(&app).await {
         yt_claim();
         // Unlike the Spirc path there is no connect-state to keep consistent,
@@ -2102,6 +2259,10 @@ pub async fn seek_playback(app: AppHandle, position_ms: u32) -> Result<(), AppEr
     if let Some(soloist) = soloist(&app).await {
         return soloist.seek(position_ms);
     }
+    if uses_native(&app).await {
+        // episodes too: it aims at the episode's own stream when one plays
+        return crate::native::player::seek(&app, position_ms).await;
+    }
     if uses_youtube(&app).await {
         return yt_seek(&app, position_ms).await;
     }
@@ -2131,6 +2292,12 @@ pub async fn preload_track(app: AppHandle, id: String) -> Result<(), AppError> {
     if soloist(&app).await.is_some() {
         // Soloist fetches what it plays itself, and anything put in its
         // queue could never be taken out again if the app's queue changed
+        return Ok(());
+    }
+    if uses_native(&app).await {
+        let app = app.clone();
+        // episodes stream from their first chunk: nothing worth preloading
+        tokio::spawn(async move { crate::native::player::preload(&app, &id).await });
         return Ok(());
     }
     if uses_youtube(&app).await {
@@ -2186,6 +2353,7 @@ pub async fn set_volume(app: AppHandle, level: u8) -> Result<(), AppError> {
         app.state::<AppState>().soloist.set_volume(level.min(100));
     }
 
+    crate::native::connect::poke();
     save_setting(&pool, "player_volume", &level.to_string()).await
 }
 
@@ -2273,6 +2441,9 @@ pub async fn set_audio_quality(app: AppHandle, quality: String) -> Result<(), Ap
     drop(s);
 
     save_setting(&pool, "audio_quality", val).await?;
+    // the native engine reads the bitrate per track; what it opened ahead was
+    // at the old one
+    crate::native::player::clear_prepared();
 
     if crate::apple::is_active() {
         crate::apple::playback::clear_prepared().await;
@@ -2561,9 +2732,121 @@ pub async fn connect_set_repeat(app: AppHandle, context: bool, track: bool) -> R
     with_spirc(&app, |inner| inner.set_repeat(context, track)).await
 }
 
+/// a native-engine jam guest's paused handover: the song loaded and paused at
+/// `position_ms`, so the host's resume and seek act on it (spirc does this
+/// for itself). nothing to do on any other player
+#[tauri::command]
+pub async fn jam_load_paused(app: AppHandle, id: String, position_ms: u32) -> Result<(), AppError> {
+    if !uses_native(&app).await {
+        return Ok(());
+    }
+    crate::native::player::load(&app, &id, position_ms, true).await
+}
+
+/// the interface's queue, as the native engine's Connect device publishes it
+#[derive(Debug, Deserialize)]
+pub struct NativeQueue {
+    #[serde(default)]
+    current:     Option<crate::native::connect::QueueEntry>,
+    #[serde(default)]
+    prev:        Vec<crate::native::connect::QueueEntry>,
+    #[serde(default)]
+    next:        Vec<crate::native::connect::QueueEntry>,
+    #[serde(default)]
+    context_uri: Option<String>,
+    #[serde(default)]
+    shuffle:     bool,
+    /// "none" | "all" | "one", as the queue store has it
+    #[serde(default)]
+    repeat:      String,
+}
+
+/// native engine: the queue changed, so its Connect device republishes it (a
+/// hosted jam's guests see it there). `None` while a jam guest, whose queue
+/// is the jam's. nothing to do on any other player
+#[tauri::command]
+pub async fn native_connect_queue(app: AppHandle, queue: Option<NativeQueue>) -> Result<Option<String>, AppError> {
+    if !uses_native(&app).await {
+        return Ok(None);
+    }
+    // Liked Songs' real uri names the account; unknown, the song stands alone
+    let context_uri = match queue.as_ref().and_then(|q| q.context_uri.as_deref()) {
+        Some("spotify:collection:tracks") => crate::native::token::bearer(&app)
+            .await
+            .ok()
+            .filter(|b| !b.username.is_empty())
+            .map(|b| format!("spotify:user:{}:collection", b.username)),
+        other => other.filter(|c| c.starts_with("spotify:")).map(str::to_string),
+    };
+    Ok(crate::native::connect::set_queue(queue.map(|q| crate::native::connect::Queue {
+        current: q.current,
+        prev: q.prev,
+        next: q.next,
+        context_uri,
+        shuffle: q.shuffle,
+        repeat_context: q.repeat == "all",
+        repeat_track: q.repeat == "one",
+        revision: String::new(),
+    })))
+}
+
 /// a jam guest's pause is theirs alone (hold = true); resuming rejoins the
 /// jam where it has got to meanwhile
 #[tauri::command]
 pub async fn jam_hold(app: AppHandle, hold: bool) -> Result<(), AppError> {
+    // the native engine has no spirc: the interface pauses and rejoins, and
+    // its device only has to stop following the host meanwhile
+    let pool = app.state::<AppState>().db.clone();
+    if crate::native::chosen(&pool).await {
+        crate::native::connect::hold(hold);
+        return Ok(());
+    }
     with_spirc(&app, |inner| inner.set_jam_hold(hold)).await
+}
+
+#[cfg(test)]
+mod connect_switch {
+    use super::*;
+
+    async fn pool(settings: &[(&str, &str)]) -> sqlx::SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (k, v) in settings {
+            sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, 0)").bind(k).bind(v).execute(&pool).await.unwrap();
+        }
+        pool
+    }
+
+    #[tokio::test]
+    async fn soloist_locks_the_switch_and_keeps_the_device_down() {
+        if !crate::soloist::install::supported() {
+            return; // Soloist has no build for this platform
+        }
+        let pool = pool(&[("spotify_product", "premium"), ("playback_backend", "soloist"), (crate::native::CONNECT_KEY, "1")]).await;
+        let state = connect_device_state(&pool).await;
+        assert_eq!(state.locked.as_deref(), Some("soloist"));
+        assert!(!state.shown, "the native device must not be listed beside Soloist");
+        // the device task only runs for the native engine
+        assert!(!crate::native::chosen(&pool).await);
+    }
+
+    #[tokio::test]
+    async fn native_engine_follows_the_switch() {
+        let on = pool(&[("spotify_product", "premium"), ("playback_backend", "native")]).await;
+        let state = connect_device_state(&on).await;
+        assert_eq!((state.locked, state.enabled, state.shown), (None, true, true));
+        let off = pool(&[("spotify_product", "premium"), ("playback_backend", "native"), (crate::native::CONNECT_KEY, "0")]).await;
+        let state = connect_device_state(&off).await;
+        assert_eq!((state.enabled, state.shown), (false, false));
+    }
+
+    #[test]
+    fn only_soloist_refuses_a_change() {
+        assert_eq!(connect_lock(Backend::Soloist), Some("soloist"));
+        assert_eq!(connect_lock(Backend::Native), None);
+        assert_eq!(connect_lock(Backend::Spotify), Some("librespot"));
+    }
 }

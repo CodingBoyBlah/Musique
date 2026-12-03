@@ -20,12 +20,15 @@ import { usePrefsStore, type SidebarMode } from "../store/prefs.store";
 import { usePlayerStore } from "../store/player.store";
 import {
   type AudioQuality,
+  type ConnectDeviceState,
   type PlaybackBackend,
+  getConnectDevice,
+  setConnectDevice,
   setPlaybackBackend,
   resumeOrPlay,
 } from "../api/playback";
 import { playheadMs } from "../lib/playClock";
-import { jamRole } from "../store/jam.store";
+import { jamRole, nativeHost } from "../store/jam.store";
 import { usePlaybackBackend } from "../hooks/usePlaybackBackend";
 import { toast } from "../store/toast.store";
 import { errMsg } from "../lib/err";
@@ -536,6 +539,22 @@ function infoIcon(label: string) {
 
 const SOLOIST_INFO = infoIcon("Spotify's own player, run by Musique. Requires Premium and a personal key");
 const LIBRESPOT_INFO = infoIcon("Musique's built-in player. Requires Premium");
+const NATIVE_INFO = infoIcon("Spotify without librespot, the way Sonora does it: one sign-in, Spotify's own APIs. Requires Premium. Beta");
+
+/* "Show as a Spotify Connect device": why the switch can't be used under the
+   current player, or what it does. */
+function connectHint(state: ConnectDeviceState | undefined): string {
+  switch (state?.locked) {
+    case "soloist":
+      return "Soloist is Spotify's own player and already shows up as this computer, so this stays off while Soloist plays.";
+    case "librespot":
+      return "librespot always shows up as a Connect device. Pick the Native player to choose.";
+    case "unavailable":
+      return "Needs a Spotify player (librespot, Native or Soloist) on Premium.";
+    default:
+      return "Lets your phone and other Spotify apps find Musique and play on it.";
+  }
+}
 
 /* The service the app shows. Both can be signed in at once; picking one that
    isn't signed in yet opens its sign-in. */
@@ -564,6 +583,7 @@ function spotifyPlayerOptions(
   return [
     // Spotify only streams audio to Premium, so a free account can't pick either.
     { value: "spotify", label: "librespot", disabled: !spotifyAvailable, info: LIBRESPOT_INFO },
+    { value: "native", label: "Native", disabled: !spotifyAvailable, info: NATIVE_INFO },
     ...(soloistSupported
       ? [{ value: "soloist" as const, label: "Soloist", disabled: !spotifyAvailable, info: SOLOIST_INFO }]
       : []),
@@ -1024,6 +1044,18 @@ function PlaybackCard() {
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ["playback-backend"] });
     qc.invalidateQueries({ queryKey: ["soloist"] });
+    qc.invalidateQueries({ queryKey: ["connect-device"] });
+  };
+
+  const { data: connectDevice } = useQuery({ queryKey: ["connect-device"], queryFn: getConnectDevice });
+  const changeConnectDevice = (enabled: boolean) => {
+    qc.setQueryData<ConnectDeviceState>(["connect-device"], (old) => (old ? { ...old, enabled, shown: enabled } : old));
+    setConnectDevice(enabled)
+      .then((next) => qc.setQueryData(["connect-device"], next))
+      .catch((e) => {
+        toast.error(errMsg(e));
+        qc.invalidateQueries({ queryKey: ["connect-device"] });
+      });
   };
 
   const switchTo = (mode: PlaybackBackend) => {
@@ -1035,6 +1067,9 @@ function PlaybackCard() {
     setPlaybackBackend(mode)
       .then(() => {
         refresh();
+        if (mode === "native" && backend && !backend.native_ready) {
+          toast.error("Sign out and back in once to use the Native player. It takes one tab.");
+        }
         if (seq === backendReq.current) carryOn(wasPlaying, id);
       })
       .catch((e) => {
@@ -1046,6 +1081,12 @@ function PlaybackCard() {
   };
 
   const changeBackend = (mode: PlaybackBackend) => {
+    // a jam hosted on the native engine lives in its queue and its device;
+    // another player can't carry it on
+    if (nativeHost() && mode !== backend?.active) {
+      toast("End your Jam before switching players");
+      return;
+    }
     if (mode === "soloist" && soloist && !soloist.has_key) {
       // nothing to start it with yet: ask for the key first, and only switch
       // once it is in
@@ -1164,7 +1205,11 @@ function PlaybackCard() {
                   ? "Playing through YouTube Music. Pick a player to stream from Spotify instead."
                   : onSoloist
                   ? "Spotify's own player, run by Musique on this computer. Metadata, artwork and lyrics always come from Spotify."
-                  : "Musique's built-in player streams straight from Spotify. Soloist runs Spotify's own player instead."
+                  : active === "native"
+                  ? "Spotify without librespot, the way Sonora does it: Spotify's own APIs and one sign-in, audio through Musique's player. Beta."
+                  : backend?.native_grant
+                  ? "You signed in with one tab (Native). librespot works with that sign-in too."
+                  : "Musique's built-in player streams straight from Spotify. Native drops librespot. Soloist runs Spotify's own player."
               }
               control={
                 <Segmented
@@ -1172,6 +1217,27 @@ function PlaybackCard() {
                   options={spotifyPlayerOptions(backend?.spotify_available ?? false, backend?.soloist_supported ?? false)}
                   onChange={changeBackend}
                   layoutId="settings-playback-backend"
+                />
+              }
+            />
+            <div style={{ height: 14 }} />
+            <SettingRow
+              label="Show as a Spotify Connect device"
+              hint={connectHint(connectDevice)}
+              control={
+                <Switch
+                  label="Show as a Spotify Connect device"
+                  checked={
+                    connectDevice
+                      ? connectDevice.locked === "soloist" || connectDevice.locked === "unavailable"
+                        ? false
+                        : connectDevice.locked === "librespot"
+                        ? true
+                        : connectDevice.enabled
+                      : false
+                  }
+                  disabled={!connectDevice || connectDevice.locked !== null}
+                  onChange={changeConnectDevice}
                 />
               }
             />

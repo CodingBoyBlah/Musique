@@ -100,6 +100,7 @@ pub const ACCOUNT_SETTING_KEYS: &[&str] = &[
     "spotify_token_expires_at",
     "spotify_playback_token",
     "spotify_auth_client_id",
+    "spotify_native_grant",
     "library_last_synced",
 ];
 // last.fm is deliberately absent: it is a separate account the user linked
@@ -123,6 +124,7 @@ pub const SESSION_SETTING_KEYS: &[&str] = &[
     "spotify_profile_url",
     "spotify_token_expires_at",
     "spotify_auth_client_id",
+    "spotify_native_grant",
 ];
 
 pub fn compute_device_id(device_name: &str) -> String {
@@ -243,7 +245,11 @@ async fn do_refresh(pool: &SqlitePool, auth: &RwLock<AuthState>) -> Result<Strin
         let epoch = auth_epoch();
         let refresh_token = auth.read().await.refresh_token.clone()
             .ok_or_else(|| AppError::Auth("Not logged in".into()))?;
+        let native = get_setting_value(pool, "spotify_native_grant").await?.as_deref() == Some("1");
         let client_id = match get_setting_value(pool, "spotify_auth_client_id").await? {
+            // the native sign-in's tokens belong to the desktop client and
+            // only renew under it
+            Some(cid) if native && cid.trim() == PLAYBACK_CLIENT_ID => cid,
             Some(cid) if !cid.trim().is_empty() && cid.trim() != PLAYBACK_CLIENT_ID => cid,
             _ => get_active_client_id(pool).await,
         };
@@ -359,7 +365,17 @@ pub async fn complete_login(
     ]).await?;
     let refresh_token = resp.refresh_token
         .ok_or_else(|| AppError::Auth("Spotify did not return a refresh token".into()))?;
-    let profile = fetch_profile_retrying(&resp.access_token).await;
+    // The native sign-in's token is refused by api.spotify.com (the desktop
+    // client id is rate-limited there for good), so its profile comes from
+    // Spotify's own APIs.
+    let native = client_id == PLAYBACK_CLIENT_ID;
+    let profile = if native {
+        crate::native::webapi::profile_signing_in(&resp.access_token)
+            .await
+            .and_then(|v| serde_json::from_value::<profile::SpotifyProfile>(v).map_err(|e| AppError::Network(format!("profile: {e}"))))
+    } else {
+        fetch_profile_retrying(&resp.access_token).await
+    };
 
     // Network work runs outside the commit lock. Logout can invalidate it at
     // any point, and its response may only be stored for the original session.
@@ -370,6 +386,11 @@ pub async fn complete_login(
     let expires_at = now_ms() + resp.expires_in as i64 * 1_000;
     upsert_setting(pool, "spotify_token_expires_at", &expires_at.to_string()).await?;
     upsert_setting(pool, "spotify_auth_client_id", client_id).await?;
+    upsert_setting(pool, "spotify_native_grant", if native { "1" } else { "0" }).await?;
+    crate::native::webapi::set_active(native);
+    if let (true, Ok(p)) = (native, profile.as_ref()) {
+        crate::native::webapi::set_username(&p.id);
+    }
     match profile {
         Ok(p) => cache_profile(pool, &p).await?,
         Err(e) => {

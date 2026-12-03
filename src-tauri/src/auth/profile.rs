@@ -84,6 +84,10 @@ pub struct Profile {
 }
 
 pub async fn fetch_profile(token: &str) -> Result<SpotifyProfile, AppError> {
+    if crate::native::webapi::active() {
+        let me = crate::native::webapi::me(token).await?;
+        return serde_json::from_value(me).map_err(|e| AppError::Network(format!("profile: {e}")));
+    }
     fetch_profile_at(token, "https://api.spotify.com/v1/me").await
 }
 

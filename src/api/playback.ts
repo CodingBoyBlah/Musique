@@ -115,6 +115,28 @@ export const connectSetShuffle = (on: boolean): Promise<void> => invoke("connect
 export const connectSetRepeat  = (context: boolean, track: boolean): Promise<void> => invoke("connect_set_repeat", { context, track });
 // a jam guest's pause is theirs alone; releasing it rejoins the jam where it is
 export const jamHold           = (hold: boolean): Promise<void> => invoke("jam_hold", { hold });
+// native engine: the jam's song loaded paused, so the host's resume and seek act on it
+export const jamLoadPaused     = (id: string, positionMs: number): Promise<void> =>
+  invoke("jam_load_paused", { id, positionMs: Math.max(0, Math.floor(positionMs)) });
+
+export interface NativeQueueEntry {
+  id: string;
+  uid: string;
+  provider: "context" | "queue";
+  // in a jam, the member id of whoever queued it
+  added_by: string | null;
+}
+export interface NativeQueue {
+  current: NativeQueueEntry | null;
+  prev: NativeQueueEntry[];
+  next: NativeQueueEntry[];
+  context_uri: string | null;
+  shuffle: boolean;
+  repeat: "none" | "one" | "all";
+}
+// native engine: what its connect device publishes as the queue (null: none of ours, a jam guest)
+// answers with the published queue_revision
+export const nativeConnectQueue = (queue: NativeQueue | null): Promise<string | null> => invoke("native_connect_queue", { queue });
 export const pausePlayback   = (): Promise<void> => {
   ++playbackRequest;
   return invoke("pause_playback");
@@ -145,6 +167,19 @@ export const resumeOrPlay    = (id: string, positionMs: number): Promise<void> =
   store.setLastPlayingAt(Date.now());
   return invoke<void>("resume_or_play", { id, positionMs: safePos, contextUri: contextUriFor(id) }).catch(playbackFailure(request));
 };
+/* the local player itself, past the jam routing above: a native-engine jam
+   guest plays what social-connect sends it (see lib/jam.ts) */
+export const playLocal = (id: string, positionMs: number): Promise<void> => {
+  const request = ++playbackRequest;
+  const store = usePlayerStore.getState();
+  const safePos = Math.max(0, Math.floor(positionMs || 0));
+  store.setIsRemotePlayback(false);
+  store.setTargetState("playing");
+  store.setPlaying(true);
+  store.setPosition(safePos);
+  store.setLastPlayingAt(Date.now());
+  return invoke<void>("resume_or_play", { id, positionMs: safePos, contextUri: null }).catch(playbackFailure(request));
+};
 export const stopPlayback    = (): Promise<void>                     => invoke("stop_playback");
 export const seekPlayback    = (positionMs: number): Promise<void>   => {
   const ms = Math.max(0, Math.round(positionMs));
@@ -174,8 +209,9 @@ export const setAudioQuality = (quality: AudioQuality): Promise<void> =>
 // `active` is both the backend in use and the selected value - there's no
 // separate stored preference to disagree with it.
 
-// "apple" is reported (never chosen) while an Apple Music account is signed in
-export type PlaybackBackend = "spotify" | "soloist" | "youtube" | "apple";
+// "apple" is reported (never chosen) while an Apple Music account is signed in.
+// "native" is the native Spotify engine: Sonora-style, no librespot.
+export type PlaybackBackend = "spotify" | "native" | "soloist" | "youtube" | "apple";
 
 export interface BackendState {
   active:            PlaybackBackend;
@@ -184,7 +220,27 @@ export interface BackendState {
   spotify_available: boolean;
   /** Whether Spotify publishes Soloist for this computer. */
   soloist_supported: boolean;
+  /** The account came in through the native (one-tab) sign-in. */
+  native_grant:      boolean;
+  /** The native engine can play without signing in again. */
+  native_ready:      boolean;
 }
+
+/** "Show as a Spotify Connect device". */
+export interface ConnectDeviceState {
+  /** What the listener chose; the native engine follows it. */
+  enabled: boolean;
+  /** Whether this computer is listed right now. */
+  shown:   boolean;
+  /** Why the switch can't be used under the current player, if it can't. */
+  locked:  "soloist" | "librespot" | "unavailable" | null;
+}
+
+export const getConnectDevice = (): Promise<ConnectDeviceState> =>
+  invoke("get_connect_device");
+
+export const setConnectDevice = (enabled: boolean): Promise<ConnectDeviceState> =>
+  invoke("set_connect_device", { enabled });
 
 export const getPlaybackBackend = (): Promise<BackendState> =>
   invoke("get_playback_backend");

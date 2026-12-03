@@ -254,7 +254,8 @@ impl YtPlayback {
     }
 
     /// Play a pre-opened `rodio::Source` through the local prebuffer and sink
-    /// (used by Apple Music playback; `gain` is linear amplitude).
+    /// (used by Apple Music and the native Spotify engine; `gain` is linear
+    /// amplitude).
     pub fn play_source(
         &self,
         track_id: &str,
@@ -273,7 +274,7 @@ impl YtPlayback {
         } else {
             1.0
         };
-        eprintln!("[apple] playing {track_id} from {position_ms}ms");
+        eprintln!("[local] playing {track_id} from {position_ms}ms");
         self.finish_load(track_id, duration_ms, clamped_gain, position_ms, source, ring);
     }
 
