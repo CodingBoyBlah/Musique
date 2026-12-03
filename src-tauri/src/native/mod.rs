@@ -1208,6 +1208,7 @@ async fn probe_episode(id: Option<String>) -> i32 {
         return 5;
     }
 
+    let fallback_ids: Vec<String> = picks.iter().map(|(u, _)| u.clone()).collect();
     let mut failed = 0;
     for (uri, label) in picks {
         let t = std::time::Instant::now();
@@ -1231,45 +1232,7 @@ async fn probe_episode(id: Option<String>) -> i32 {
             opened.len,
             opened.duration_ms
         );
-        let duration_ms = opened.duration_ms;
-        let input = opened.input;
-        let report = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            let (mut decoder, segments) = player::episode_decoder(input).map_err(|e| e.to_string())?;
-            let rate = decoder.sample_rate();
-            let channels = decoder.channels();
-            let mut rms = |n: usize| {
-                let mut sum = 0f64;
-                let mut got = 0usize;
-                for s in decoder.by_ref().take(n) {
-                    sum += (s as f64) * (s as f64);
-                    got += 1;
-                }
-                (got, (sum / got.max(1) as f64).sqrt())
-            };
-            let two_seconds = rate as usize * channels as usize * 2;
-            let (got, start_rms) = rms(two_seconds);
-            let seek_to = std::time::Duration::from_millis((duration_ms / 2).max(1000));
-            let t = std::time::Instant::now();
-            decoder.try_seek(seek_to).map_err(|e| format!("seek: {e}"))?;
-            let seek_ms = t.elapsed().as_millis();
-            let (got2, mid_rms) = {
-                let mut sum = 0f64;
-                let mut got = 0usize;
-                for s in decoder.by_ref().take(two_seconds) {
-                    sum += (s as f64) * (s as f64);
-                    got += 1;
-                }
-                (got, (sum / got.max(1) as f64).sqrt())
-            };
-            if got == 0 || start_rms == 0.0 {
-                return Err(format!("decoded {got} samples, all silent"));
-            }
-            Ok(format!(
-                "{rate}Hz x{channels}{}: decoded {got} samples from the start (rms {start_rms:.4}), seek to {}s in {seek_ms}ms, {got2} samples after (rms {mid_rms:.4})",
-                if segments.is_some() { " (fragmented mp4)" } else { "" },
-                seek_to.as_secs()
-            ))
-        })
+        let report = tokio::task::spawn_blocking(move || decode_report(opened.input, opened.duration_ms))
         .await;
         match report {
             Ok(Ok(r)) => eprintln!("[episode] {label}: {r}"),
@@ -1283,8 +1246,108 @@ async fn probe_episode(id: Option<String>) -> i32 {
             }
         }
     }
+    if std::env::args().any(|a| a == "--fallback") {
+        failed += probe_fallback(&pool, &bearer.token, &fallback_ids).await;
+    }
     eprintln!("[episode] {failed} failed");
     if failed == 0 { 0 } else { 1 }
+}
+
+/// What the app falls back to when Spotify has no playable audio for an
+/// episode (or it fails to decode or to key): the show's feed, else YouTube.
+async fn probe_fallback(pool: &sqlx::SqlitePool, token: &str, uris: &[String]) -> i32 {
+    // the app answers Web API calls from spclient on a native sign-in (the
+    // desktop client is refused there); the fallback looks episodes up that way
+    webapi::set_active(true);
+    let mut failed = 0;
+    for uri in uris {
+        let id = uri.rsplit(':').next().unwrap_or_default();
+        let t = std::time::Instant::now();
+        let found = match crate::episode_audio::resolve(pool, token, id).await {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("[episode] fallback {uri}: resolve failed: {e}");
+                failed += 1;
+                continue;
+            }
+        };
+        let opened = match crate::episode_audio::remote::open(&found.url, found.user_agent).await {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("[episode] fallback {uri}: open failed: {e}");
+                failed += 1;
+                continue;
+            }
+        };
+        let mime = found
+            .mime
+            .clone()
+            .or(opened.content_type.clone())
+            .map(|m| m.split(';').next().unwrap_or_default().trim().to_string())
+            .filter(|m| m.starts_with("audio/"));
+        eprintln!(
+            "[episode] fallback {uri}: via {} ({}), {} - first chunk in {}ms, {} bytes",
+            found.via,
+            url::Url::parse(&found.url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default(),
+            mime.as_deref().unwrap_or("audio"),
+            t.elapsed().as_millis(),
+            opened.len
+        );
+        let duration_ms = found.duration_ms;
+        let input = player::EpisodeInput::Remote(opened.reader, mime);
+        match tokio::task::spawn_blocking(move || decode_report(input, duration_ms)).await {
+            Ok(Ok(r)) => eprintln!("[episode] fallback: {r}"),
+            Ok(Err(e)) => {
+                eprintln!("[episode] fallback: decode failed: {e}");
+                failed += 1;
+            }
+            Err(e) => {
+                eprintln!("[episode] fallback: decode task: {e}");
+                failed += 1;
+            }
+        }
+    }
+    failed
+}
+
+/// Decode two seconds from the start and two after a seek to the middle, as
+/// the player would, and say how it went.
+fn decode_report(input: player::EpisodeInput, duration_ms: u64) -> Result<String, String> {
+    let (mut decoder, segments) = player::episode_decoder(input).map_err(|e| e.to_string())?;
+    let rate = decoder.sample_rate();
+    let channels = decoder.channels();
+    let mut rms = |n: usize| {
+        let mut sum = 0f64;
+        let mut got = 0usize;
+        for s in decoder.by_ref().take(n) {
+            sum += (s as f64) * (s as f64);
+            got += 1;
+        }
+        (got, (sum / got.max(1) as f64).sqrt())
+    };
+    let two_seconds = rate as usize * channels as usize * 2;
+    let (got, start_rms) = rms(two_seconds);
+    let seek_to = std::time::Duration::from_millis((duration_ms / 2).max(1000));
+    let t = std::time::Instant::now();
+    decoder.try_seek(seek_to).map_err(|e| format!("seek: {e}"))?;
+    let seek_ms = t.elapsed().as_millis();
+    let (got2, mid_rms) = {
+        let mut sum = 0f64;
+        let mut got = 0usize;
+        for s in decoder.by_ref().take(two_seconds) {
+            sum += (s as f64) * (s as f64);
+            got += 1;
+        }
+        (got, (sum / got.max(1) as f64).sqrt())
+    };
+    if got == 0 || start_rms == 0.0 {
+        return Err(format!("decoded {got} samples, all silent"));
+    }
+    Ok(format!(
+        "{rate}Hz x{channels}{}: decoded {got} samples from the start (rms {start_rms:.4}), seek to {}s in {seek_ms}ms, {got2} samples after (rms {mid_rms:.4})",
+        if segments.is_some() { " (fragmented mp4)" } else { "" },
+        seek_to.as_secs()
+    ))
 }
 
 fn probe_app_data() -> Option<std::path::PathBuf> {
@@ -1294,7 +1357,7 @@ fn probe_app_data() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Library/Application Support"));
     #[cfg(all(unix, not(target_os = "macos")))]
     let base = std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")));
+.map(std::path::PathBuf::from)
+.or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")));
     base.map(|b| b.join("dev.boyblah.musique"))
 }
