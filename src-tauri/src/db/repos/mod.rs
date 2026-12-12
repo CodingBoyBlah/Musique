@@ -3,6 +3,7 @@ pub mod artists;
 pub mod playback_history;
 pub mod playlists;
 pub mod saved_tracks;
+pub mod pins;
 pub mod search_history;
 pub mod tracks;
 pub mod users;

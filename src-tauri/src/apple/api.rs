@@ -1187,6 +1187,7 @@ pub(crate) async fn home_feed_with(client: &AppleClient) -> Result<HomeFeed, App
         greeting: None,
         sections,
         shortcuts,
+        chips: Vec::new(),
     })
 }
 
@@ -1901,6 +1902,200 @@ pub(crate) async fn report_play_with(
     client.post_activity(&body).await
 }
 
+// ---- library pins -------------------------------------------------------------------------
+//
+// The web player's own pins API (its `libraryPinsAPI` module): `GET /me/library/pins` lists the
+// pins in display order, `POST`/`DELETE /me/library/pins/{library id}` add and remove one. Pins
+// name library items only, so a catalog id is resolved to its library copy first. Writes are
+// eventually consistent: the web player re-reads until its change shows, and so does the
+// frontend's merge (it keeps a fresh local write over a stale read).
+
+/// Most pins Apple Music keeps (the web player's limit). Past it the add answers HTTP 400.
+pub const MAX_LIBRARY_PINS: usize = 6;
+
+/// A pin Musique can show: an album or a playlist, keyed by the same id the rest of the app
+/// uses for it (the catalog id where Apple has one, else the library id).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct LibraryPin {
+    pub id:        String,
+    pub name:      String,
+    pub image_url: Option<String>,
+    #[serde(rename = "type")]
+    pub kind:      &'static str,
+}
+
+/// What a pin is, as Musique pins it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinKind {
+    Album,
+    Playlist,
+}
+
+impl PinKind {
+    pub fn parse(raw: &str) -> Result<PinKind, AppError> {
+        match raw {
+            "album" => Ok(PinKind::Album),
+            "playlist" => Ok(PinKind::Playlist),
+            other => Err(AppError::InvalidInput(format!("Apple Music cannot pin a {other}"))),
+        }
+    }
+
+    fn singular(self) -> &'static str {
+        match self {
+            PinKind::Album => "album",
+            PinKind::Playlist => "playlist",
+        }
+    }
+
+    fn plural(self) -> &'static str {
+        match self {
+            PinKind::Album => "albums",
+            PinKind::Playlist => "playlists",
+        }
+    }
+}
+
+/// Message prefix the frontend reads to tell a full pin list from any other failure.
+pub const PIN_LIMIT_ERROR: &str = "pin-limit";
+
+pub async fn library_pins() -> Result<Vec<LibraryPin>, AppError> {
+    let c = client::current().await?;
+    library_pins_with(&c).await
+}
+
+pub async fn set_library_pin(id: &str, kind: PinKind, pinned: bool) -> Result<(), AppError> {
+    let c = client::current().await?;
+    set_library_pin_with(&c, id, kind, pinned).await
+}
+
+pub(crate) async fn library_pins_with(client: &AppleClient) -> Result<Vec<LibraryPin>, AppError> {
+    let limit = MAX_LIBRARY_PINS.to_string();
+    let body = match client
+        .get(
+            "/me/library/pins",
+            &[
+                ("meta", "libraryPin"),
+                ("limit", &limit),
+                ("include[library-albums]", "catalog"),
+                ("include[library-playlists]", "catalog"),
+            ],
+        )
+        .await
+    {
+        Ok(b) => b,
+        // an account that never pinned anything may have no pins resource at all
+        Err(AppError::NotFound(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(parse_library_pins(&body))
+}
+
+/// Reads the pins answer, in Apple's order, keeping the albums and playlists. Songs, artists
+/// and videos can be pinned in Apple Music but Musique's sidebar holds neither, so they are
+/// left on Apple untouched.
+pub(crate) fn parse_library_pins(body: &str) -> Vec<LibraryPin> {
+    let mut pins = Vec::new();
+    for row in &wire::parse_page(body).data {
+        match wire::str_field(row, "type") {
+            Some("library-albums" | "albums") => {
+                if let Some(a) = wire::parse_album(row) {
+                    pins.push(LibraryPin {
+                        id:        a.item.id,
+                        name:      a.item.name,
+                        image_url: a.item.image_url,
+                        kind:      "album",
+                    });
+                }
+            }
+            Some("library-playlists" | "playlists") => {
+                if let Some(p) = wire::parse_playlist(row) {
+                    pins.push(LibraryPin { id: p.id, name: p.name, image_url: p.image_url, kind: "playlist" });
+                }
+            }
+            _ => {}
+        }
+    }
+    pins
+}
+
+pub(crate) async fn set_library_pin_with(
+    client: &AppleClient,
+    id: &str,
+    kind: PinKind,
+    pinned: bool,
+) -> Result<(), AppError> {
+    let id = require_id(id, kind.plural())?;
+    let lib_id = match resolve_pin_library_id(client, kind, id).await? {
+        Some(lid) => lid,
+        None if !pinned => return Ok(()), // not in the library, so not pinned on Apple either
+        None => {
+            // a pin names a library item: put a catalog album or playlist in the library first,
+            // which is what pinning it from Apple's own apps implies too
+            let key = format!("ids[{}]", kind.plural());
+            client.post("/me/library", &[(key.as_str(), id)], None).await?;
+            let mut found = None;
+            for wait_ms in [0u64, 400, 800, 1600] {
+                tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                found = resolve_pin_library_id(client, kind, id).await?;
+                if found.is_some() {
+                    break;
+                }
+            }
+            found.ok_or_else(|| {
+                AppError::NotFound(format!("Apple Music has not added this {} to your library yet", kind.singular()))
+            })?
+        }
+    };
+
+    let path = format!("/me/library/pins/{}", encode_segment(&lib_id));
+    if pinned {
+        match client.post(&path, &[], None).await {
+            Ok(_) => Ok(()),
+            Err(AppError::Network(msg)) if msg.contains(" 400 ") => Err(AppError::InvalidInput(format!(
+                "{PIN_LIMIT_ERROR}: Apple Music keeps at most {MAX_LIBRARY_PINS} pins"
+            ))),
+            Err(e) => Err(e),
+        }
+    } else {
+        match client.delete(&path, &[]).await {
+            Ok(()) | Err(AppError::NotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The library id a pin of `id` goes by: `id` itself when it is one, else its catalog item's
+/// library copy, if the library holds one.
+async fn resolve_pin_library_id(
+    client: &AppleClient,
+    kind: PinKind,
+    id: &str,
+) -> Result<Option<String>, AppError> {
+    if wire::is_library_id(id) {
+        return Ok(Some(id.to_owned()));
+    }
+    match lookup_library_id(client, kind.plural(), id).await {
+        Ok(Some(lid)) => return Ok(Some(lid)),
+        Ok(None) => {}
+        // the catalog `library` relationship is not served for every kind: fall through to the
+        // library listing, which every account has
+        Err(AppError::Network(_)) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(match kind {
+        PinKind::Album => library_albums_parsed_with(client)
+            .await?
+            .into_iter()
+            .find(|a| a.item.id == id)
+            .and_then(|a| a.library_id),
+        PinKind::Playlist => library_playlists_parsed_with(client)
+            .await?
+            .into_iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.library_id),
+    })
+}
+
 fn require_id<'a>(id: &'a str, kind: &str) -> Result<&'a str, AppError> {
     let trimmed = id.trim();
     if trimmed.is_empty() {
@@ -2091,5 +2286,34 @@ mod tests {
         unfollow_playlist_with(&client, "pl.1").await.unwrap();
 
         server.abort();
+    }
+
+    #[test]
+    fn pins_keep_albums_and_playlists_in_apples_order_under_the_apps_ids() {
+        let body = json!({ "data": [
+            { "id": "p.Edit1", "type": "library-playlists",
+              "attributes": { "name": "Mine", "canEdit": true, "artwork": { "url": "https://a/{w}x{h}bb.{f}" } },
+              "meta": { "libraryPin": { "positionUUID": "u1" } } },
+            { "id": "i.Song", "type": "library-songs", "attributes": { "name": "A song" } },
+            { "id": "l.Alb", "type": "library-albums",
+              "attributes": { "name": "Local name", "trackCount": 10 },
+              "relationships": { "catalog": { "data": [
+                  { "id": "1440857781", "type": "albums", "attributes": { "name": "Discovery", "trackCount": 14,
+                    "artistName": "Daft Punk", "artwork": { "url": "https://b/{w}x{h}bb.{f}" } } } ] } } },
+            { "id": "p.Follow", "type": "library-playlists",
+              "attributes": { "name": "Today's Hits", "canEdit": false },
+              "relationships": { "catalog": { "data": [
+                  { "id": "pl.f4d106fed2bd41149aaacabb233eb5eb", "type": "playlists",
+                    "attributes": { "name": "Today's Hits", "curatorName": "Apple Music" } } ] } } }
+        ]}).to_string();
+        let pins = parse_library_pins(&body);
+        let got: Vec<(&str, &str)> = pins.iter().map(|p| (p.id.as_str(), p.kind)).collect();
+        assert_eq!(got, vec![
+            ("p.Edit1", "playlist"),
+            ("1440857781", "album"),
+            ("pl.f4d106fed2bd41149aaacabb233eb5eb", "playlist"),
+        ]);
+        assert_eq!(pins[1].name, "Discovery");
+        assert!(pins[0].image_url.as_deref().is_some_and(|u| !u.contains("{w}")));
     }
 }

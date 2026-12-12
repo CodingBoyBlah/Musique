@@ -138,6 +138,31 @@ async fn finish_sign_in(app: &AppHandle, cookies: &str) -> Result<auth::AuthStat
     Ok(status_from(Some(stored)))
 }
 
+/// The Apple Music account's library pins that Musique can show (albums and playlists), in
+/// Apple's order.
+#[tauri::command]
+pub async fn apple_library_pins() -> Result<Vec<crate::apple::api::LibraryPin>, AppError> {
+    require_apple()?;
+    crate::apple::api::library_pins().await
+}
+
+/// Pins or unpins an album or playlist on the Apple Music account. A full pin list fails with
+/// an `InvalidInput` whose message starts `pin-limit`.
+#[tauri::command]
+pub async fn apple_set_pin(id: String, kind: String, pinned: bool) -> Result<(), AppError> {
+    require_apple()?;
+    let kind = crate::apple::api::PinKind::parse(&kind)?;
+    crate::apple::api::set_library_pin(&id, kind, pinned).await
+}
+
+fn require_apple() -> Result<(), AppError> {
+    if crate::apple::is_active() {
+        Ok(())
+    } else {
+        Err(AppError::InvalidInput("Apple Music is not the active provider".into()))
+    }
+}
+
 /// The auth status of the signed-in Apple account, or signed out when no token is kept.
 pub async fn auth_status(db: &sqlx::SqlitePool) -> auth::AuthStatus {
     if crate::apple::auth::load_user_token().is_none() {
