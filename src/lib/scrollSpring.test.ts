@@ -55,3 +55,30 @@ it("glides through changing layout targets, settles, and yields immediately to t
   expect(el.scrollTop).toBe(1600);
   expect(spring.running).toBe(false);
 });
+
+it("never moves faster than the cap, and still lands without overshooting", () => {
+  let now = 0;
+  let id = 0;
+  const frames = new Map<number, FrameRequestCallback>();
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+    frames.set(++id, cb);
+    return id;
+  });
+  vi.stubGlobal("cancelAnimationFrame", (key: number) => frames.delete(key));
+  const el = { scrollTop: 0, scrollHeight: 20000, clientHeight: 400 } as HTMLElement;
+  const spring = createScrollSpring(el, 0.6, 1200);
+  spring.to(5000);
+  let previous = 0;
+  for (let i = 0; i < 600 && spring.running; i++) {
+    now += 1000 / 60;
+    const pending = [...frames.values()];
+    frames.clear();
+    pending.forEach((cb) => cb(now));
+    expect(el.scrollTop - previous).toBeLessThanOrEqual(1200 / 60 + 0.01);
+    expect(el.scrollTop).toBeLessThanOrEqual(5000);
+    previous = el.scrollTop;
+  }
+  expect(el.scrollTop).toBe(5000);
+  expect(spring.target).toBe(5000);
+});

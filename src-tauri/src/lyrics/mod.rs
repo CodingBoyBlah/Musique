@@ -752,3 +752,60 @@ mod tests {
         assert_eq!(chosen.lines[0].text, "Apple wording");
     }
 }
+
+/// Real word-level lyrics with backing vocals and duets, for the lyric
+/// camera's harness (LYRIC_FIXTURES_DIR must be set):
+/// `cargo test --lib lyrics::camera_fixtures -- --ignored --nocapture`
+#[cfg(test)]
+mod camera_fixtures {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn dump() {
+        let dir = std::path::PathBuf::from(std::env::var("LYRIC_FIXTURES_DIR").expect("LYRIC_FIXTURES_DIR"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let songs = [
+            ("exile", "4pvb0WLRcMtbPGmtejJJ6y"),
+            ("levitating", "39LLxExYz6ewLAcYrzQQyP"),
+            ("blinding-lights", "0VjIjW4GlUZAMYd2vXMi3b"),
+            ("espresso", "2qSkIjg1o9h3YT9RAgYN75"),
+            ("birds-of-a-feather", "6dOtVTDdiauQNBQEDOtlAB"),
+            ("apt", "5vNRhkKd0yEAg8suGBpjeY"),
+            ("please-please-please", "5N3hjp1WNayUPZrA8kJmJP"),
+            ("cruel-summer", "1BxfuPKGuaTgP7aM0Bbdwr"),
+            ("starboy", "7MXVkk9YMctZqd1Srtv4MB"),
+            ("shape-of-you", "7qiZfU4dY1lWllzX7mPBI3"),
+            ("someone-you-loved", "7qEHsqek33rTcFNT9PFqLf"),
+            ("anti-hero", "0V3wPSX9ygBnCm8psDIegu"),
+            ("good-4-u", "4ZtFanR9U6ndgddUvNcjcG"),
+            ("watermelon-sugar", "6UelLqGlWMcVH1E5c4H7lY"),
+            ("bohemian-2011", "3z8h0TU7ReDPLIbEnYhWZb"),
+            ("stay", "5PjdY0CKGZdEuoNab3yDmX"),
+            ("peaches", "4iJyoBOLtHqaGxP12qzhQI"),
+            ("savage-love", "1xQ6trAsedVPCdbtDAmk0c"),
+            ("señorita", "0TK2YIli7K1leLovkQiNik"),
+            ("dance-monkey", "2XU0oxnq2qxCpomAAuJY8K"),
+        ];
+        for (name, id) in songs {
+            let track = TrackRef { id: id.into(), name: String::new(), artist: String::new(), album: String::new(), isrc: None, duration_ms: 0 };
+            let Some(cand) = providers::amll::fetch(&track).await else {
+                println!("{name}: not in AMLL");
+                continue;
+            };
+            let lyrics = finalize(id, &cand, 0, false);
+            let bg = lyrics.lines.iter().filter(|l| l.bg.is_some()).count();
+            let duet = lyrics.lines.iter().filter(|l| matches!(l.role, crate::lyrics::types::LineRole::Duet)).count();
+            // most lines sung at once
+            let mut most = 0;
+            for l in &lyrics.lines {
+                let end = l.end_ms.unwrap_or(l.time_ms + 1);
+                let at = lyrics.lines.iter().filter(|o| o.time_ms <= l.time_ms && o.end_ms.unwrap_or(o.time_ms + 1) > l.time_ms).count();
+                most = most.max(at);
+                let _ = end;
+            }
+            println!("{name}: {} lines, {bg} with backing vocals, {duet} duet, up to {most} at once", lyrics.lines.len());
+            std::fs::write(dir.join(format!("{name}.json")), serde_json::to_string(&lyrics).unwrap()).unwrap();
+        }
+    }
+}

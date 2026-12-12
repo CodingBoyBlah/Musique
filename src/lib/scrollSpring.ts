@@ -18,7 +18,12 @@
  * mistake. `response` is Apple's term: roughly how long it takes to get there.
  *
  * Integrated in closed form each frame rather than stepped, so it is exact at
- * any frame rate and a dropped frame cannot make it overshoot. */
+ * any frame rate and a dropped frame cannot make it overshoot.
+ *
+ * Speed is capped (`maxVelocity`, px/s): a long way to go - a seek, a verse
+ * that jumps several lines - glides at a readable speed instead of whipping
+ * the column past the reader. Capping only ever slows it, so it still cannot
+ * overshoot. */
 
 export interface ScrollSpring {
   /** move toward `target`, keeping whatever velocity is already in flight */
@@ -27,14 +32,21 @@ export interface ScrollSpring {
   jump: (target: number) => void;
   /** halt where it is (the user took over) */
   stop: () => void;
+  /** content above moved by `delta`: move with it, in the same frame, keeping
+   *  any motion in flight (scroll anchoring - nothing visibly jumps) */
+  shift: (delta: number) => void;
   readonly running: boolean;
+  /** where it is headed (or resting) */
+  readonly target: number;
 }
 
 export const LYRIC_SCROLL_RESPONSE = 0.6;
+export const LYRIC_SCROLL_MAX_VELOCITY = 1800;
 
 export function createScrollSpring(
   el: HTMLElement,
   response = LYRIC_SCROLL_RESPONSE,
+  maxVelocity = LYRIC_SCROLL_MAX_VELOCITY,
 ): ScrollSpring {
   const omega = (2 * Math.PI) / response;
 
@@ -61,8 +73,16 @@ export function createScrollSpring(
     const d0 = pos - target;
     const c2 = vel + omega * d0;
     const decay = Math.exp(-omega * dt);
-    const d = (d0 + c2 * dt) * decay;
+    let d = (d0 + c2 * dt) * decay;
     vel = (c2 - omega * (d0 + c2 * dt)) * decay;
+    if (Math.abs(vel) > maxVelocity) {
+      // cap the speed: move no further than the cap allows this frame, toward
+      // the target, never past it
+      const stepMax = maxVelocity * dt;
+      const moved = Math.min(Math.abs(d0 - d), stepMax);
+      d = d0 - Math.sign(d0) * moved;
+      vel = Math.sign(vel) * maxVelocity;
+    }
     pos = target + d;
 
     if (Math.abs(d) < 0.5 && Math.abs(vel) < 8) {
@@ -94,8 +114,18 @@ export function createScrollSpring(
       el.scrollTop = target;
     },
     stop: halt,
+    shift(delta) {
+      if (!delta) return;
+      pos += delta;
+      target = clampT(target + delta);
+      el.scrollTop = raf ? pos : el.scrollTop + delta;
+      if (!raf) pos = el.scrollTop;
+    },
     get running() {
       return raf !== 0;
+    },
+    get target() {
+      return target;
     },
   };
 }

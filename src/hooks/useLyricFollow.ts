@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { createScrollSpring, type ScrollSpring } from "../lib/scrollSpring";
 import type { OverlappingVoice } from "../lib/lyricsRows";
+import { LEAD_MS, planMove } from "../lib/lyricCamera";
 
 /* Keep the sung line in view - until the reader takes the column.
  *
@@ -12,7 +13,14 @@ import type { OverlappingVoice } from "../lib/lyricsRows";
  *    movement animates.
  *
  * 2. Line to line, one spring (lib/scrollSpring) that keeps its velocity, so
- *    fast verses glide instead of kicking on every line.
+ *    fast verses glide instead of kicking on every line. Its speed is capped.
+ *    The camera follows one anchor that only ever moves forward in time: the
+ *    lead voice of the newest line. Older lines still being sung, backing
+ *    vocals and duet answers are never chased - chasing them is what pulled the
+ *    column back up each time one ended. It sets off a moment before each new
+ *    line starts, so the line arrives with the singer, and when a row above
+ *    changes height (a finished backing vocal folding away) the scroll moves
+ *    with it in the same frame, so nothing on screen jumps (lib/lyricCamera).
  *
  * 3. The reader always wins. A wheel, a touch, a scroll key or a grab of the
  *    scrollbar stops the spring on the spot and lets go of the column - the
@@ -29,17 +37,20 @@ export function useLyricFollow({
   scrollRef,
   rowRefs,
   active,
-  overlapping,
   resetKey,
   trackKey,
   targetFor,
   reduceMotion,
   layoutKey,
+  rowStarts,
+  getClock,
 }: {
   scrollRef: RefObject<HTMLDivElement | null>;
   rowRefs: RefObject<(HTMLDivElement | null)[]>;
   active: number;
-  overlapping: OverlappingVoice[];
+  /** voices still being sung from other rows. Not followed (see 2. above);
+      kept so the callers' shape doesn't change */
+  overlapping?: OverlappingVoice[];
   /** changes whenever the column's rows are rebuilt (loaded, upgraded) */
   resetKey: unknown;
   /** changes only when the song changes. a mid-song rebuild (word timings
@@ -50,16 +61,25 @@ export function useLyricFollow({
   reduceMotion: boolean | null;
   /** remeasure when visibility preferences change the row heights */
   layoutKey?: unknown;
+  /** each row's start, and the playback clock: to set off for the next line
+      a moment before it starts */
+  rowStarts?: number[];
+  getClock?: () => number;
 }) {
   const [detached, setDetached] = useState(false);
   const detachedRef = useRef(false);
   const placedRef = useRef(false);
   const springRef = useRef<{ el: HTMLElement; spring: ScrollSpring } | null>(null);
   const idleRef = useRef(0);
+  const waitRef = useRef(0);
+  const leadRef = useRef(0);
+  const lastMoveRef = useRef(0);
   const activeRef = useRef(active);
   activeRef.current = active;
   const targetForRef = useRef(targetFor);
   targetForRef.current = targetFor;
+  const clockRef = useRef(getClock);
+  clockRef.current = getClock;
 
   const springFor = (cont: HTMLDivElement) => {
     if (springRef.current?.el !== cont) {
@@ -90,56 +110,95 @@ export function useLyricFollow({
 
   useEffect(() => {
     if (detached || active < 0) return;
-    const el = rowRefs.current?.[active];
     const cont = scrollRef.current;
-    if (!el || !cont) return;
+    if (!cont || !rowRefs.current?.[active]) return;
 
-    const follow = () => {
-      if (detachedRef.current) return;
-      const spring = springFor(cont);
-      let target = targetForRef.current(el, cont);
-      if (overlapping.length) {
-        // Center only the singing voices, leaving the previous main line out.
-        const voices = [
-          ...el.querySelectorAll<HTMLElement>('[data-lyric-secondary="false"]'),
-          ...overlapping.flatMap((v) => {
-            const voice = rowRefs.current[v.row]?.querySelector<HTMLElement>(`[data-lyric-voice="${v.voice}"]`);
-            return voice ? [voice] : [];
-          }),
-        ];
-        if (voices.length) {
-          // Voice transforms animate independently. Measure their fixed layout
-          // boxes so the target does not drift while a main line grows to 1x.
-          const bounds = voices.map((v) => {
-            const row = v.offsetParent as HTMLElement;
-            const top = row.getBoundingClientRect().top + row.clientTop + v.offsetTop;
-            return { top, bottom: top + v.offsetHeight };
-          });
-          const top = Math.min(...bounds.map((b) => b.top));
-          const bottom = Math.max(...bounds.map((b) => b.bottom));
-          target = cont.scrollTop + (top + bottom) / 2
-            - cont.getBoundingClientRect().top - cont.clientTop - cont.clientHeight / 2;
-        }
+    // where the column rests for a row: its lead voice on the reading line.
+    // The lead, not the row's box, so a backing vocal opening up underneath
+    // doesn't move the target
+    const restFor = (row: HTMLDivElement) => {
+      const lead = row.querySelector<HTMLElement>('[data-lyric-secondary="false"]');
+      if (!lead) return targetForRef.current(row, cont);
+      // layout boxes only (offsets), never getBoundingClientRect: the active
+      // line scales up as it lights, and a measure taken mid-animation gave a
+      // different target each time it was read, so the column drifted back
+      let top = 0;
+      for (let el: HTMLElement | null = lead; el && el !== row; el = el.offsetParent as HTMLElement | null) {
+        top += el.offsetTop;
+        if (el.offsetParent === null) break;
       }
+      const leadCenter = top + lead.offsetHeight / 2;
+      // the reading line targetFor puts a row's centre on, for the lead instead
+      return targetForRef.current(row, cont) + leadCenter - row.clientHeight / 2;
+    };
+
+    let anchorRow = active;
+    const goTo = (index: number) => {
+      const row = rowRefs.current?.[index];
+      if (!row || detachedRef.current) return;
+      anchorRow = index;
+      const spring = springFor(cont);
+      const target = restFor(row);
       if (!placedRef.current || reduceMotion) {
         spring.jump(target);
         placedRef.current = true;
+        lastMoveRef.current = performance.now();
         return;
       }
+      const heading = spring.running ? spring.target : cont.scrollTop;
+      const step = planMove(target, heading, performance.now(), lastMoveRef.current);
+      if (step.kind === "stay") return;
+      if (step.kind === "wait") {
+        window.clearTimeout(waitRef.current);
+        waitRef.current = window.setTimeout(() => goTo(anchorRow), step.ms);
+        return;
+      }
+      lastMoveRef.current = performance.now();
       spring.to(target);
-      // the spring is left running on purpose: the next line re-targets it mid-flight
     };
-    follow();
+    goTo(active);
 
-    // Revealing/hiding sublyrics changes the target throughout the transition.
-    // Keep the same spring and velocity as those layout measurements move.
-    const observer = new ResizeObserver(follow);
+    // set off for the next line a beat early, so it lands as it's sung
+    const next = active + 1;
+    const scheduleLead = () => {
+      const start = rowStarts?.[next];
+      const now = clockRef.current?.();
+      if (start === undefined || now === undefined || !rowRefs.current?.[next]) return;
+      const wait = start - LEAD_MS - now;
+      if (wait > 30_000) return;
+      leadRef.current = window.setTimeout(() => {
+        // paused, or seeked away, since: only go if the line really is next
+        const at = clockRef.current?.() ?? 0;
+        if (at >= start - LEAD_MS - 40 && at < start) goTo(next);
+        else if (at < start - LEAD_MS - 40) scheduleLead();
+      }, Math.max(0, wait));
+    };
+    scheduleLead();
+
+    // a row above changing height moves everything under it: move the scroll
+    // with it in the same frame (scroll anchoring), so the line being sung
+    // stays put while a finished backing vocal folds away above it
+    let anchorTop = rowRefs.current[anchorRow]?.offsetTop ?? 0;
+    const observer = new ResizeObserver(() => {
+      if (detachedRef.current) return;
+      const row = rowRefs.current?.[anchorRow];
+      if (!row) return;
+      const top = row.offsetTop;
+      if (top !== anchorTop) springFor(cont).shift(top - anchorTop);
+      anchorTop = top;
+    });
     observer.observe(cont);
     for (const row of rowRefs.current) {
       if (row) observer.observe(row);
     }
-    return () => observer.disconnect();
-  }, [active, overlapping, resetKey, layoutKey, reduceMotion, detached, rowRefs, scrollRef]);
+    const rebase = window.setTimeout(() => { anchorTop = rowRefs.current?.[anchorRow]?.offsetTop ?? anchorTop; });
+    return () => {
+      observer.disconnect();
+      window.clearTimeout(waitRef.current);
+      window.clearTimeout(leadRef.current);
+      window.clearTimeout(rebase);
+    };
+  }, [active, resetKey, layoutKey, reduceMotion, detached, rowRefs, scrollRef, rowStarts]);
 
   // the reader's hands on the column
   useEffect(() => {
@@ -198,6 +257,8 @@ export function useLyricFollow({
   useEffect(
     () => () => {
       window.clearTimeout(idleRef.current);
+      window.clearTimeout(waitRef.current);
+      window.clearTimeout(leadRef.current);
       springRef.current?.spring.stop();
     },
     [],

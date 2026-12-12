@@ -1,13 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
 import { useCanvas } from "../../hooks/useCanvas";
 import { useVideoAmbient } from "../../hooks/useVideoAmbient";
 import { PodcastStage } from "../podcast/PodcastStage";
 import { TranscriptView } from "../podcast/TranscriptView";
 import { isEpisodeId } from "../../utils/episode";
 import type { Canvas } from "../../api/internal";
+import type { TrackItem } from "../../types/spotify";
 import { coverUrl } from "../../lib/coverUrl";
 import { motion, AnimatePresence, useReducedMotion } from "framer-motion";
-import { Minimize2 } from "@/lib/icons";
+import { Minimize2, MoreHorizontal, Heart } from "@/lib/icons";
+import { useCurrentLike } from "../../hooks/useCurrentLike";
 import { useUIStore } from "../../store/ui.store";
 import { usePlayerStore } from "../../store/player.store";
 import { usePlayerControls } from "../../hooks/usePlayerControls";
@@ -22,6 +26,14 @@ import { EASE_OUT } from "../../lib/motion";
 import { type Ambient } from "../../lib/ambient";
 import "../../styles/lyrics.css";
 import { PlayerBar } from "./PlayerBar";
+import { Transport } from "./player/Transport";
+import { Scrubber } from "./player/Scrubber";
+import { PlayerButton } from "./player/PlayerButton";
+import { useNowPlayingMore } from "./player/NowPlayingBlock";
+import { Tooltip } from "../ui/Tooltip";
+import { useContextMenu } from "../ui/ContextMenu";
+import { prefetchAlbum, prefetchArtist } from "../../lib/prefetch";
+import { fmtMs } from "../../utils/fmt";
 import { MeshRoom } from "./MeshRoom";
 import {
   LyricInterlude,
@@ -156,12 +168,14 @@ function LyricShade({ base, light, ready }: { base: string; light: number; ready
  * through exactly where the lyrics are. One mask on a static image rasterises
  * once - it is not a filter and it costs nothing per frame. */
 function Sleeve({
-  url, alt, canvas, onVideo,
+  url, alt, canvas, onVideo, classic = false,
 }: {
   url: string | null | undefined;
   alt: string;
   canvas?: Canvas | null;
   onVideo?: (v: HTMLVideoElement | null) => void;
+  /** Settings -> Appearance "Classic": the cover framed, not full bleed */
+  classic?: boolean;
 }) {
   const src = coverUrl(url, 900) ?? url;
   const reduceMotion = useReducedMotion();
@@ -202,8 +216,25 @@ const SLEEVE_MASK = [
   "radial-gradient(ellipse 44% 36% at 0% 100%, transparent 6%, #000 94%)",
 ].join(", ");
 
+  /* Classic: a framed, rounded square that sits in the deck's flow (ClassicDeck
+     sizes it), no mask. Edge: full bleed down the left, feathered. */
+  const mask = classic ? {} : { WebkitMaskImage: SLEEVE_MASK, maskImage: SLEEVE_MASK, maskComposite: "intersect" as const };
+  const fill: React.CSSProperties = {
+    position: "absolute", inset: 0,
+    width: "100%", height: "100%", objectFit: "cover", objectPosition: "center",
+    ...mask,
+  };
+  const outer: React.CSSProperties = classic
+    ? {
+        position: "relative", width: "100%", aspectRatio: "1 / 1", flexShrink: 0,
+        borderRadius: 12, overflow: "hidden", pointerEvents: "none",
+        background: "rgba(255,255,255,0.04)",
+        boxShadow: "0 30px 80px rgba(0,0,0,0.45), 0 0 0 1px rgba(255,255,255,0.08)",
+      }
+    : { position: "absolute", left: 0, top: 0, bottom: 0, width: "62%", overflow: "hidden", pointerEvents: "none" };
+
   return (
-    <div aria-hidden style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: "62%", overflow: "hidden", pointerEvents: "none" }}>
+    <div aria-hidden data-sleeve={classic ? "classic" : "edge"} style={outer}>
       <AnimatePresence initial={false}>
         {video ? (
           <motion.video
@@ -221,13 +252,7 @@ const SLEEVE_MASK = [
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
-            style={{
-              position: "absolute", inset: 0,
-              width: "100%", height: "100%", objectFit: "cover", objectPosition: "center",
-              WebkitMaskImage: SLEEVE_MASK,
-              maskImage: SLEEVE_MASK,
-              maskComposite: "intersect",
-            }}
+            style={fill}
           />
         ) : (
         <motion.img
@@ -240,19 +265,129 @@ const SLEEVE_MASK = [
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.4, ease: [0.22, 1, 0.36, 1] }}
-          style={{
-            position: "absolute", inset: 0,
-            width: "100%", height: "100%", objectFit: "cover", objectPosition: "center",
-            WebkitMaskImage: SLEEVE_MASK,
-            maskImage: SLEEVE_MASK,
-            maskComposite: "intersect",
-          }}
+          style={fill}
         />
         )}
       </AnimatePresence>
     </div>
   );
 }
+
+/* CLASSIC - the cover framed in the middle of the left half, with the
+ * now-playing controls set underneath it the way a standalone music player
+ * lays them out: title and artist with the ⋯ menu, the progress line with its
+ * times, then the transport. There is no dock in this mode.
+ *
+ * The cover takes whatever height is left after the controls (about 230px of
+ * them plus the window's top strip), capped by the column's width so a wide,
+ * short window still fits the whole deck. */
+const DECK_W = "clamp(220px, min(calc(100vh - 340px), 36vw), 600px)";
+
+function ClassicDeck({
+  track, canvas, onVideo, fade,
+}: {
+  track: TrackItem;
+  canvas: Canvas | null | undefined;
+  onVideo: (v: HTMLVideoElement | null) => void;
+  fade: React.CSSProperties;
+}) {
+  const qc = useQueryClient();
+  const setOpen = usePlayerStore((s) => s.setImmersiveOpen);
+  const durationMs = usePlayerStore((s) => s.durationMs);
+  const { seek } = usePlayerControls();
+  const moreEntries = useNowPlayingMore();
+  const like = useCurrentLike();
+  const { open: openMenu, element: menuEl } = useContextMenu();
+  const [dragFrac, setDragFrac] = useState<number | null>(null);
+  const onScrubState = useCallback((_active: boolean, frac: number | null) => setDragFrac(frac), []);
+  const album = track.album;
+  const podcast = isEpisodeId(track.id);
+
+  return (
+    <div
+      style={{
+        position: "absolute", left: 0, top: 0, bottom: 0, width: "50%", zIndex: 5,
+        display: "flex", alignItems: "center", justifyContent: "center",
+        padding: "clamp(52px, 8vh, 84px) clamp(20px, 3vw, 50px) clamp(20px, 4vh, 44px)",
+        pointerEvents: "none",
+      }}
+    >
+      <div className="imm-deck" style={{ width: DECK_W, display: "flex", flexDirection: "column", pointerEvents: "auto" }}>
+        <Sleeve url={album?.image_url} alt={track.name} canvas={canvas} onVideo={onVideo} classic />
+
+        <div data-idle-hold style={{ ...fade, display: "flex", flexDirection: "column", marginTop: "clamp(16px, 2.6vh, 26px)" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <div key={track.id} className="np-swap" style={{ flex: 1, minWidth: 0 }}>
+              <div className="imm-deck-title">
+                {album?.id ? (
+                  <Link to={`/album/${album.id}`} onClick={() => setOpen(false)} className="pb-link" onPointerEnter={() => prefetchAlbum(qc, album.id)}>
+                    {track.name}
+                  </Link>
+                ) : track.name}
+              </div>
+              <div className="imm-deck-sub">
+                {track.artists.map((a, i) => (
+                  <span key={a.id || i}>
+                    {i > 0 && ", "}
+                    {a.id ? (
+                      <Link to={`/artist/${a.id}`} onClick={() => setOpen(false)} className="pb-link" onPointerEnter={() => prefetchArtist(qc, a.id)}>
+                        {a.name}
+                      </Link>
+                    ) : a.name}
+                  </span>
+                ))}
+                {album?.name && album.name !== track.name && <span> — {album.name}</span>}
+              </div>
+            </div>
+            {!podcast && like.id && (
+              <Tooltip label={like.liked ? "Remove from Liked Songs" : "Save to Liked Songs"}>
+                <PlayerButton
+                  label={like.liked ? "Remove from Liked Songs" : "Save to Liked Songs"}
+                  size={34}
+                  onClick={like.toggle}
+                  className="np-more imm-deck-more"
+                  style={{ color: like.liked ? "var(--color-accent)" : undefined }}
+                >
+                  <Heart size={18} strokeWidth={2.1} active={like.liked} />
+                </PlayerButton>
+              </Tooltip>
+            )}
+            {!podcast && (
+              <Tooltip label="More">
+                <PlayerButton label="More" size={34} onClick={openMenu(moreEntries)} className="np-more imm-deck-more">
+                  <MoreHorizontal size={18} strokeWidth={2.2} />
+                </PlayerButton>
+              </Tooltip>
+            )}
+          </div>
+
+          <div style={{ marginTop: "clamp(12px, 2vh, 18px)" }}>
+            <Scrubber durationMs={durationMs} doSeek={seek} onState={onScrubState} />
+            <DeckTimes dragFrac={dragFrac} />
+          </div>
+
+          <div style={{ marginTop: "clamp(6px, 1.4vh, 14px)" }}>
+            <Transport showModes large />
+          </div>
+        </div>
+      </div>
+      {menuEl}
+    </div>
+  );
+}
+
+// elapsed / remaining under the line: a leaf, so the tick re-renders two spans
+const DeckTimes = memo(function DeckTimes({ dragFrac }: { dragFrac: number | null }) {
+  const positionMs = usePlayerStore((s) => s.positionMs);
+  const durationMs = usePlayerStore((s) => s.durationMs);
+  const shown = dragFrac !== null ? Math.floor(dragFrac * durationMs) : Math.min(positionMs, durationMs);
+  return (
+    <div className="imm-deck-times tnum" aria-hidden>
+      <span>{fmtMs(shown)}</span>
+      <span>-{fmtMs(Math.max(0, durationMs - shown))}</span>
+    </div>
+  );
+});
 
 // synced lyrics same wordby word engine as the side LyricsPanel too
 
@@ -303,7 +438,7 @@ function ImmersiveLyrics({ glow, ink }: { glow: string; ink: string }) {
 
   // first placement jumps, line-to-line springs, and the reader can take over
   const { detached, recenter } = useLyricFollow({
-    scrollRef, rowRefs, active, overlapping, resetKey: rows, trackKey: followTrackId, targetFor, reduceMotion, layoutKey: autoHideSublyrics,
+    scrollRef, rowRefs, active, overlapping, resetKey: rows, trackKey: followTrackId, targetFor, reduceMotion, layoutKey: autoHideSublyrics, rowStarts, getClock,
   });
 
   function seekTo(i: number) {
@@ -494,6 +629,9 @@ export function Immersive() {
   // the same cached read AmbientBg does: the lyric ink and glow come off the
   // cover, so the type is lit by the record it belongs to
   const coverAmbient = useAmbient(track?.album?.image_url);
+  const immersiveArt = usePrefsStore((s) => s.immersiveArt);
+  // podcasts keep their own stage and the dock
+  const classic = immersiveArt === "classic" && !isEpisodeId(track?.id);
   // only fetch while the view is actually up
   const canvas = useCanvas(open ? track?.id : null);
   const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
@@ -536,7 +674,7 @@ export function Immersive() {
     ro.observe(el);
     setDockH(el.offsetHeight);
     return () => ro.disconnect();
-  }, [open, !!track]);
+  }, [open, !!track, classic]);
 
   // esc closes
   useEffect(() => {
@@ -568,13 +706,14 @@ export function Immersive() {
           onAnimationComplete={() => {
             if (usePlayerStore.getState().immersiveOpen) useUIStore.getState().setImmersiveCovered(true);
           }}
+          className="imm-root"
           style={{ position: "fixed", inset: 0, zIndex: 900, overflow: "hidden", color: "#fff", background: "#07070b", cursor: hideControls ? "none" : undefined, ...IMMERSIVE_TYPE }}
         >
           <AmbientBg url={track.album?.image_url} override={videoAmbient} />
           {podcast ? (
             <PodcastStage track={track} onVideo={setVideoEl} />
           ) : (
-            <Sleeve url={track.album?.image_url} alt={track.name} canvas={canvas} onVideo={setVideoEl} />
+            !classic && <Sleeve url={track.album?.image_url} alt={track.name} canvas={canvas} onVideo={setVideoEl} />
           )}
           <LyricShade
             base={(videoAmbient ?? coverAmbient).base}
@@ -590,6 +729,9 @@ export function Immersive() {
             data-tauri-drag-region
             style={{ position: "absolute", top: 0, left: 0, right: 0, height: 40, zIndex: 4 }}
           />
+
+          {/* over the shade, so the framed cover keeps its full brightness */}
+          {classic && <ClassicDeck track={track} canvas={canvas} onVideo={setVideoEl} fade={controlsFade} />}
 
           {/* The sleeve owns the left of the window; the lyrics and the dock
               share a single column down the right.
@@ -616,7 +758,7 @@ export function Immersive() {
                 display: "flex",
                 flexDirection: "column",
                 minHeight: 0,
-                ["--lyr-dock" as string]: hideControls ? "0px" : `calc(${dockH}px + clamp(12px, 1.6vh, 20px))`,
+                ["--lyr-dock" as string]: hideControls || classic ? "0px" : `calc(${dockH}px + clamp(12px, 1.6vh, 20px))`,
                 transition: hideControls ? `--lyr-dock ${HIDE_S}s ${HIDE_EASE}` : `--lyr-dock ${SHOW_S}s ease-out`,
               }}
             >
@@ -661,7 +803,7 @@ export function Immersive() {
               {/* The app's own dock, minus the 44px sleeve - it is already
                   filling the screen behind this. Same component, so transport,
                   scrubber, volume, devices and queue all behave identically. */}
-              <motion.div
+              {!classic && <motion.div
                 initial={{ opacity: 0, transform: "translateY(14px)" }}
                 animate={{ opacity: 1, transform: "translateY(0px)", transitionEnd: { transform: "none" } }}
                 // the same path out as in
@@ -676,7 +818,7 @@ export function Immersive() {
                 >
                   <PlayerBar immersive />
                 </div>
-              </motion.div>
+              </motion.div>}
             </div>
           </div>
         </motion.div>

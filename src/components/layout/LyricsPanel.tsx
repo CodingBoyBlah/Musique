@@ -167,7 +167,7 @@ function SongLyricsPanel() {
     [],
   );
   const { detached, recenter } = useLyricFollow({
-    scrollRef, rowRefs, active, overlapping, resetKey: rows, trackKey: followTrackId, targetFor, reduceMotion, layoutKey: autoHideSublyrics,
+    scrollRef, rowRefs, active, overlapping, resetKey: rows, trackKey: followTrackId, targetFor, reduceMotion, layoutKey: autoHideSublyrics, rowStarts, getClock,
   });
 
   function seekTo(i: number) {
@@ -340,7 +340,11 @@ function SongLyricsPanel() {
                         ? "background-color 0.16s ease"
                         : "background-color 0.16s ease, scale 0.12s cubic-bezier(0.23, 1, 0.32, 1)",
                       contentVisibility: isActive || row.interlude || overlapping.some((v) => v.row === ri) ? "visible" : "auto",
-                      containIntrinsicSize: "0 40px",
+                      /* `auto`: remember the row's real size. Without it, the frame
+                         a row stopped being active (visible -> auto) laid it out
+                         at the 40px placeholder, and every line below jumped up
+                         ~50px for one frame and back */
+                      containIntrinsicSize: "auto 0px auto 40px",
                       display: "flex",
                       flexDirection: "column",
                       ["--lyr-voice-gap" as string]: "3px",
