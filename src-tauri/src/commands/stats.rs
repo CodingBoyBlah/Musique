@@ -1,7 +1,8 @@
-//! your listening, computed locally from the taste engine's `listen_events`.
-//! nothing leaves the machine and nothing here needs a network - it's the
-//! offline, spotify-independent half of the stats (a wrapped you can open any
-//! day of the year).
+//! your listening. `get_spotify_stats` is spotify's own view (the account's
+//! top lists, every device). `get_listening_stats` is the local fallback,
+//! computed from the taste engine's `listen_events`: it only knows what was
+//! played in musique, but it needs no network and has play counts, streaks
+//! and the heatmap that spotify doesn't expose.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -364,6 +365,74 @@ pub async fn get_listening_stats(app: AppHandle, range: Option<String>) -> Resul
     })
 }
 
+// --- spotify's own numbers ---------------------------------------------------
+// what spotify itself says you listen to most: the account's `me/top` lists
+// (4 weeks / 6 months / 12 months), cached by the library sync. unlike the
+// local stats above, this counts listening on every device, not just musique.
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpotifyStats {
+    pub time_range:  String,
+    /// in spotify's rank order
+    pub top_tracks:  Vec<TrackItem>,
+    pub top_artists: Vec<ArtistItem>,
+    /// albums that show up most (rank-weighted) among the top songs
+    pub top_albums:  Vec<AlbumItem>,
+    /// genres of the top artists, rank-weighted
+    pub top_genres:  Vec<GenreShare>,
+}
+
+/// rank-weighted album order from a ranked track list: rank 0 counts 50, rank 49 counts 1
+pub(crate) fn albums_from_tracks(tracks: &[TrackItem], top: usize) -> Vec<AlbumItem> {
+    let mut score: HashMap<String, (i64, usize, AlbumItem)> = HashMap::new();
+    for (i, t) in tracks.iter().enumerate() {
+        let Some(al) = &t.album else { continue };
+        let w = (50 - i as i64).max(1);
+        let e = score.entry(al.id.clone()).or_insert_with(|| {
+            let mut al = al.clone();
+            if al.artists.is_empty() {
+                al.artists = t.artists.clone();
+            }
+            (0, i, al)
+        });
+        e.0 += w;
+    }
+    let mut out: Vec<(i64, usize, AlbumItem)> = score.into_values().collect();
+    // ties go to the album whose best song ranks higher
+    out.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    out.into_iter().take(top).map(|e| e.2).collect()
+}
+
+#[tauri::command]
+pub async fn get_spotify_stats(app: AppHandle, time_range: Option<String>) -> Result<SpotifyStats, AppError> {
+    let time_range = match time_range.as_deref() {
+        Some(r @ ("short_term" | "medium_term" | "long_term")) => r.to_string(),
+        _ => "short_term".to_string(),
+    };
+    let pool = app.state::<AppState>().db.clone();
+    let top_tracks = crate::commands::library::get_top_tracks(app.clone(), Some(time_range.clone())).await?;
+
+    let rows: Vec<(String, String, Option<String>, Option<i64>, Option<String>, i64)> = sqlx::query_as(
+        "SELECT a.id, a.name, a.image_url, a.popularity, a.genres, ta.position
+         FROM top_artists ta JOIN artists a ON a.id = ta.artist_id
+         WHERE ta.time_range = ? ORDER BY ta.position",
+    )
+    .bind(&time_range)
+    .fetch_all(&pool)
+    .await?;
+    let top_genres = genre_shares(
+        &rows.iter().map(|r| ((50 - r.5).max(1), r.4.clone())).collect::<Vec<_>>(),
+        8,
+    );
+    let top_artists = rows
+        .into_iter()
+        .map(|(id, name, image_url, popularity, _, _)| ArtistItem { id, name, image_url, popularity })
+        .collect();
+    let top_albums = albums_from_tracks(&top_tracks, 20);
+
+    Ok(SpotifyStats { time_range, top_tracks, top_artists, top_albums, top_genres })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,6 +459,40 @@ mod tests {
         assert_eq!(g[0].genre, "indie rock");
         assert!((g[0].share - 5.0 / 8.0).abs() < 1e-9);
         assert!((g[1].share - 3.0 / 8.0).abs() < 1e-9);
+    }
+
+    fn track(id: &str, album: Option<&str>) -> TrackItem {
+        TrackItem {
+            id: id.into(),
+            name: id.into(),
+            duration_ms: 0,
+            explicit: false,
+            artists: vec![ArtistItem { id: "ar".into(), name: "ar".into(), image_url: None, popularity: None }],
+            album: album.map(|a| AlbumItem {
+                id: a.into(),
+                name: a.into(),
+                album_type: "album".into(),
+                image_url: None,
+                release_date: None,
+                artists: Vec::new(),
+                popularity: None,
+            }),
+            popularity: None,
+        }
+    }
+
+    #[test]
+    fn albums_rank_weighted() {
+        // b has two songs low down (48 + 47) and beats a's single #1 (50)
+        let mut tracks = vec![track("1", Some("a")), track("2", Some("c"))];
+        tracks.push(track("3", Some("b")));
+        tracks.push(track("4", Some("b")));
+        tracks.push(track("5", None));
+        let al = albums_from_tracks(&tracks, 10);
+        let ids: Vec<&str> = al.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["b", "a", "c"]);
+        // album artists fall back to the song's artists
+        assert_eq!(al[0].artists.len(), 1);
     }
 }
 

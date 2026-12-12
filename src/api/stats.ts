@@ -28,7 +28,22 @@ export interface ListeningStats {
   biggest_day: [string, number] | null;
 }
 
-// computed locally from what you've played in musique - no network
+// local fallback: computed from what you have played in musique - no network
 export const getListeningStats = (range: StatsRange): Promise<ListeningStats> =>
   invoke("get_listening_stats", { range });
 
+
+export type SpotifyRange = "short_term" | "medium_term" | "long_term";
+
+export interface SpotifyStats {
+  time_range: SpotifyRange;
+  // spotify's own rank order, across every device on the account
+  top_tracks: TrackItem[];
+  top_artists: ArtistItem[];
+  top_albums: AlbumItem[];
+  top_genres: { genre: string; share: number }[];
+}
+
+// spotify's own top lists (me/top), cached by the library sync
+export const getSpotifyStats = (timeRange: SpotifyRange): Promise<SpotifyStats> =>
+  invoke("get_spotify_stats", { timeRange });

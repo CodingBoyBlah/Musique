@@ -2,10 +2,12 @@ import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { useEvenColumns } from "../hooks/useEvenColumns";
 import { Link, Navigate } from "react-router-dom";
 import { usePrefsStore } from "../store/prefs.store";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
+import { EASE_OUT, REFLOW_SPRING } from "../lib/motion";
 import { Stats } from "@/lib/icons";
 import { cancelHoverPrefetch, prefetchProfile, scheduleHoverPrefetch } from "../lib/prefetch";
-import { getListeningStats, type ListeningStats, type Ranked, type StatsRange } from "../api/stats";
+import { getListeningStats, getSpotifyStats, type ListeningStats, type Ranked, type SpotifyRange, type SpotifyStats, type StatsRange } from "../api/stats";
 import { SegmentedControl } from "../components/playground/PlaygroundControls";
 import { SectionTitle } from "../components/ui/SectionTitle";
 import { Shelf } from "../components/ui/Shelf";
@@ -27,6 +29,16 @@ const RANGES: { value: StatsRange; label: string }[] = [
   { value: "month", label: "30 days" },
   { value: "year", label: "This year" },
   { value: "all", label: "All time" },
+];
+const SPOTIFY_RANGES: { value: SpotifyRange; label: string }[] = [
+  { value: "short_term", label: "4 weeks" },
+  { value: "medium_term", label: "6 months" },
+  { value: "long_term", label: "12 months" },
+];
+type Source = "spotify" | "local";
+const SOURCES: { value: Source; label: string }[] = [
+  { value: "spotify", label: "Spotify" },
+  { value: "local", label: "This device" },
 ];
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const FULL_DAYS = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
@@ -149,11 +161,15 @@ function Genres({ genres }: { genres: ListeningStats["top_genres"] }) {
   );
 }
 
-function RankedTracks({ id, title, rows, contextId, caption }: { id: string; title: string; rows: Ranked<TrackItem>[]; contextId: string; caption?: string }) {
+// `plays: null` = a ranked list with no counts (spotify doesn't share them)
+type RankRow = { item: TrackItem; plays: number | null };
+function RankedTracks({ id, title, rows, contextId, caption }: { id: string; title: string; rows: Ranked<TrackItem>[] | RankRow[]; contextId: string; caption?: string }) {
   const setCurrentTrack = usePlayerStore((s) => s.setCurrentTrack);
   const playContext = useQueueStore((s) => s.playContext);
+  const reduceMotion = useReducedMotion();
   if (rows.length === 0) return null;
-  const tracks = rows.map((r) => r.item);
+  const list = rows as RankRow[];
+  const tracks = list.map((r) => r.item);
   function play(i: number) {
     const start = playContext(tracks, i, contextId);
     if (start) {
@@ -165,9 +181,20 @@ function RankedTracks({ id, title, rows, contextId, caption }: { id: string; tit
     <section aria-labelledby={id}>
       <SectionTitle id={id}>{title}</SectionTitle>
       {caption && <p className="t-caption" style={{ fontSize: 12.5, color: "var(--color-text-dim)", margin: "-4px 0 8px" }}>{caption}</p>}
-      <ol style={{ listStyle: "none", margin: 0, padding: 0 }}>
-        {rows.slice(0, 10).map((r, i) => (
-          <li key={r.item.id}>
+      {/* a song that changes rank (a new range, a refresh) glides to its new
+          row; one that joins fades up in turn, one that drops out fades away.
+          Transform and opacity only. */}
+      <ol style={{ listStyle: "none", margin: 0, padding: 0, position: "relative" }}>
+        <AnimatePresence initial={!reduceMotion} mode="popLayout">
+        {list.slice(0, 10).map((r, i) => (
+          <motion.li
+            key={r.item.id}
+            layout={reduceMotion ? false : "position"}
+            initial={reduceMotion ? false : { opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={reduceMotion ? undefined : { opacity: 0, transition: { duration: 0.14, ease: EASE_OUT } }}
+            transition={{ layout: REFLOW_SPRING, opacity: { duration: 0.24, delay: i * 0.025, ease: EASE_OUT }, y: { duration: 0.24, delay: i * 0.025, ease: EASE_OUT } }}
+          >
             <button
               type="button"
               className="q-row focus-ring"
@@ -188,12 +215,15 @@ function RankedTracks({ id, title, rows, contextId, caption }: { id: string; tit
                   {r.item.artists.map((a) => a.name).join(", ")}
                 </span>
               </span>
-              <span className="tnum t-caption" style={{ fontSize: 12, color: "var(--color-text-dim)", flexShrink: 0 }}>
-                {r.plays} {r.plays === 1 ? "play" : "plays"}
-              </span>
+              {r.plays !== null && (
+                <span className="tnum t-caption" style={{ fontSize: 12, color: "var(--color-text-dim)", flexShrink: 0 }}>
+                  {r.plays} {r.plays === 1 ? "play" : "plays"}
+                </span>
+              )}
             </button>
-          </li>
+          </motion.li>
         ))}
+        </AnimatePresence>
       </ol>
     </section>
   );
@@ -223,86 +253,170 @@ function StatTiles({ data }: { data: ListeningStats }) {
   );
 }
 
+/* spotify's own view: the account's top lists, counted across every device.
+spotify shares ranks but no play counts, so these lists show order only */
+function SpotifyView({ data, range }: { data: SpotifyStats; range: SpotifyRange }) {
+  const rows = useMemo<RankRow[]>(() => data.top_tracks.map((item) => ({ item, plays: null })), [data.top_tracks]);
+  return (
+    <>
+      <RankedTracks id="stats-sp-tracks" title="Top songs" rows={rows} contextId={`stats-spotify-${range}`} />
+      <Shelf
+        id="stats-sp-artists"
+        title="Top artists"
+        items={data.top_artists}
+        getKey={(a) => a.id}
+        renderItem={(a, i) => <ArtistCard artist={a} index={i} />}
+      />
+      <Shelf
+        id="stats-sp-albums"
+        title="Top albums"
+        items={data.top_albums}
+        getKey={(a) => a.id}
+        renderItem={(a, i) => <AlbumCard album={a} index={i} />}
+      />
+      <Genres genres={data.top_genres} />
+      <p className="t-caption" style={{ fontSize: 12, color: "var(--color-text-dim)" }}>
+        From your Spotify account, counting what you play on all your devices. Spotify refreshes these
+        lists about once a day and doesn't share play counts. Streaks and the listening clock are under This device.
+      </p>
+    </>
+  );
+}
+
+function LocalView({ data, range }: { data: ListeningStats; range: StatsRange }) {
+  const qc = useQueryClient();
+  return (
+    <>
+      <StatTiles data={data} />
+
+      <Heatmap grid={data.heatmap} />
+      <RankedTracks id="stats-top-tracks" title="Top songs" rows={data.top_tracks} contextId={`stats-top-${range}`} />
+      <Shelf
+        id="stats-top-artists"
+        title="Top artists"
+        items={data.top_artists}
+        getKey={(r) => r.item.id}
+        renderItem={(r, i) => <ArtistCard artist={r.item} index={i} />}
+      />
+      <Shelf
+        id="stats-top-albums"
+        title="Top albums"
+        items={data.top_albums}
+        getKey={(r) => r.item.id}
+        renderItem={(r, i) => <AlbumCard album={r.item} index={i} />}
+      />
+      <Genres genres={data.top_genres} />
+      <RankedTracks id="stats-repeat" title="On repeat" caption="What you can't stop playing this month." rows={data.on_repeat} contextId="stats-repeat" />
+      <RankedTracks id="stats-discoveries" title="New discoveries" caption="Songs you played for the first time in this period." rows={data.discoveries} contextId={`stats-new-${range}`} />
+      <RankedTracks id="stats-forgotten" title="Forgotten favourites" caption="Songs you used to finish every time, not played in two months." rows={data.forgotten} contextId="stats-forgotten" />
+      <p className="t-caption" style={{ fontSize: 12, color: "var(--color-text-dim)" }}>
+        Worked out on this device, only from what you play in Musique. See also your{" "}
+        <Link
+          to="/profile"
+          onMouseEnter={() => scheduleHoverPrefetch(() => prefetchProfile(qc, null))}
+          onMouseLeave={cancelHoverPrefetch}
+          onFocus={() => prefetchProfile(qc, null)}
+          onPointerDown={() => { cancelHoverPrefetch(); prefetchProfile(qc, null); }}
+          style={{ color: "var(--color-text)" }}
+        >
+          profile
+        </Link>.
+      </p>
+    </>
+  );
+}
+
 export default function StatsPage() {
   useReflowPulse();
-  const qc = useQueryClient();
+  const [source, setSource] = useState<Source>("spotify");
   const [range, setRange] = useState<StatsRange>("month");
+  const [spRange, setSpRange] = useState<SpotifyRange>("short_term");
   const enabled = usePrefsStore((s) => s.showStats);
-  const { data, isLoading, error, refetch } = useQuery({
+  const local = useQuery({
     queryKey: ["stats", range],
     queryFn: () => getListeningStats(range),
     staleTime: 60_000,
-    enabled,
+    // the last range stays up while the next loads, so its lists can move
+    // into the new order instead of blinking through a loader
+    placeholderData: keepPreviousData,
+    enabled: enabled && source === "local",
+  });
+  // under ["library"] so a finished library sync refreshes it
+  const spotify = useQuery({
+    queryKey: ["library", "spotify-stats", spRange],
+    queryFn: () => getSpotifyStats(spRange),
+    staleTime: 60_000,
+    placeholderData: keepPreviousData,
+    enabled: enabled && source === "spotify",
   });
 
   // turned off in settings: the page doesn't exist
   if (!enabled) return <Navigate to="/" replace />;
 
+  const q = source === "spotify" ? spotify : local;
+  const spData = spotify.data;
+  const spEmpty = !!spData && spData.top_tracks.length === 0 && spData.top_artists.length === 0;
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "clamp(26px, 3.4vw, 38px)" }}>
+    <div
+      aria-busy={q.isPlaceholderData || undefined}
+      style={{ display: "flex", flexDirection: "column", gap: "clamp(26px, 3.4vw, 38px)" }}
+    >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
         <h1 className="t-title" style={{ margin: 0, color: "var(--color-text-hi)" }}>Your listening</h1>
-        <SegmentedControl
-          options={RANGES.map((r) => r.label)}
-          value={RANGES.find((r) => r.value === range)!.label}
-          onChange={(label) => setRange(RANGES.find((r) => r.label === label)?.value ?? "month")}
-          layoutId="stats-range"
-        />
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <SegmentedControl
+            options={SOURCES.map((r) => r.label)}
+            value={SOURCES.find((r) => r.value === source)!.label}
+            onChange={(label) => setSource(SOURCES.find((r) => r.label === label)?.value ?? "spotify")}
+            layoutId="stats-source"
+          />
+          {source === "spotify" ? (
+            <SegmentedControl
+              options={SPOTIFY_RANGES.map((r) => r.label)}
+              value={SPOTIFY_RANGES.find((r) => r.value === spRange)!.label}
+              onChange={(label) => setSpRange(SPOTIFY_RANGES.find((r) => r.label === label)?.value ?? "short_term")}
+              layoutId="stats-sp-range"
+            />
+          ) : (
+            <SegmentedControl
+              options={RANGES.map((r) => r.label)}
+              value={RANGES.find((r) => r.value === range)!.label}
+              onChange={(label) => setRange(RANGES.find((r) => r.label === label)?.value ?? "month")}
+              layoutId="stats-range"
+            />
+          )}
+        </div>
       </div>
 
-      {isLoading ? (
+      {q.isLoading ? (
         <Loader label="Crunching your listening" />
-      ) : error || !data ? (
+      ) : q.error || !q.data ? (
         <EmptyState
           title="Couldn't load your stats"
-          description={error ? errMsg(error) : undefined}
-          action={<button type="button" className="btn-pill" onClick={() => refetch()}>Try again</button>}
+          description={q.error ? errMsg(q.error) : undefined}
+          action={<button type="button" className="btn-pill" onClick={() => q.refetch()}>Try again</button>}
         />
-      ) : data.plays === 0 ? (
+      ) : source === "spotify" && spData ? (
+        spEmpty ? (
+          <EmptyState
+            icon={<Stats size={22} />}
+            title="No Spotify stats yet"
+            description="Spotify's top lists arrive with the next library sync. Until then, This device shows what you've played in Musique."
+            action={<button type="button" className="btn-pill" onClick={() => setSource("local")}>Show this device</button>}
+          />
+        ) : (
+          <SpotifyView data={spData} range={spRange} />
+        )
+      ) : local.data && local.data.plays === 0 ? (
         <EmptyState
           icon={<Stats size={22} />}
           title="Nothing here yet"
-          description="Stats build up from what you play in Musique. Play a few songs and check back."
+          description="These stats build up from what you play in Musique. Play a few songs and check back."
         />
-      ) : (
-        <>
-          <StatTiles data={data} />
-
-          <Heatmap grid={data.heatmap} />
-          <RankedTracks id="stats-top-tracks" title="Top songs" rows={data.top_tracks} contextId={`stats-top-${range}`} />
-          <Shelf
-            id="stats-top-artists"
-            title="Top artists"
-            items={data.top_artists}
-            getKey={(r) => r.item.id}
-            renderItem={(r, i) => <ArtistCard artist={r.item} index={i} />}
-          />
-          <Shelf
-            id="stats-top-albums"
-            title="Top albums"
-            items={data.top_albums}
-            getKey={(r) => r.item.id}
-            renderItem={(r, i) => <AlbumCard album={r.item} index={i} />}
-          />
-          <Genres genres={data.top_genres} />
-          <RankedTracks id="stats-repeat" title="On repeat" caption="What you can't stop playing this month." rows={data.on_repeat} contextId="stats-repeat" />
-          <RankedTracks id="stats-discoveries" title="New discoveries" caption="Songs you played for the first time in this period." rows={data.discoveries} contextId={`stats-new-${range}`} />
-          <RankedTracks id="stats-forgotten" title="Forgotten favourites" caption="Songs you used to finish every time, not played in two months." rows={data.forgotten} contextId="stats-forgotten" />
-          <p className="t-caption" style={{ fontSize: 12, color: "var(--color-text-dim)" }}>
-            Worked out on this device from what you play in Musique. See also your{" "}
-            <Link
-              to="/profile"
-              onMouseEnter={() => scheduleHoverPrefetch(() => prefetchProfile(qc, null))}
-              onMouseLeave={cancelHoverPrefetch}
-              onFocus={() => prefetchProfile(qc, null)}
-              onPointerDown={() => { cancelHoverPrefetch(); prefetchProfile(qc, null); }}
-              style={{ color: "var(--color-text)" }}
-            >
-              profile
-            </Link>.
-          </p>
-        </>
-      )}
+      ) : local.data ? (
+        <LocalView data={local.data} range={range} />
+      ) : null}
     </div>
   );
 }
