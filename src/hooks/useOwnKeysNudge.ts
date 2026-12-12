@@ -27,7 +27,7 @@ export function useOwnKeysNudge(loggedIn: boolean) {
           localStorage.setItem(SEEN_KEY, String(Date.now()));
           toast("Tip: your own Spotify app makes search and sync more reliable", {
             kind:   "info",
-            action: { label: "Set up", onClick: () => navigate("/settings") },
+            action: { label: "Set up", onClick: () => navigate("/settings?s=integrations&open=spotify-app") },
           });
         })
         .catch(() => {});

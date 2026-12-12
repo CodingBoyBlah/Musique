@@ -1,443 +1,225 @@
-.sign-in-page {
-  display: flex;
-  flex-direction: column;
-  gap: 24px;
+/* The signed-out page (components/ui/SignInPrompt.tsx). Musique's own
+   surfaces: the card surface and hairline, 16px corners, the accent blue, the
+   display type of the big pages. Motion follows the first-run budget: one
+   entrance wave, press feedback, and state changes that blur through. */
+
+.si-page {
+    --bleed-x: clamp(14px, 2.5vw, 32px);
+    /* the whole page card, so the column can sit in its optical centre */
+    margin: -20px calc(-1 * var(--bleed-x)) -90px;
+    /* the card's height: the window less the top bar and the card's margin */
+    min-height: calc(100vh - 46px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    /* a touch above true centre, over the floating player bar */
+    padding: 32px 20px 120px;
+    box-sizing: border-box;
 }
-.sign-in-page-heading {
-  margin: 0;
-  color: var(--color-text-hi);
+.si-stage {
+    width: 100%;
+    max-width: 420px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
 }
-.sign-in-content {
-  width: 100%;
-  max-width: 460px;
-  margin: 0 auto;
-  padding: clamp(44px, 8vh, 72px) 16px 48px;
-  text-align: center;
+.si-eyebrow {
+    margin: 0 0 16px;
+    color: var(--color-text-dim);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
 }
-.sign-in-logo {
-  display: block;
-  margin: 0 auto 26px;
+.si-logo {
+    margin-bottom: 24px;
 }
-.sign-in-title {
-  margin: 0 0 10px;
-  color: var(--color-text-hi);
-  font-size: 22px;
-  font-weight: 700;
-  line-height: 1.3;
-  letter-spacing: -0.025em;
-  text-wrap: balance;
-}
-.sign-in-description {
-  max-width: 350px;
-  margin: 0 auto;
-  color: var(--color-text);
-  font-size: 13.5px;
-  line-height: 1.65;
-  text-wrap: pretty;
-}
-.sign-in-controls {
-  max-width: 380px;
-  margin: 25px auto 0;
-}
-.sign-in-actions {
-  position: relative;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-}
-.sign-in-login.btn-primary {
-  height: 42px;
-  padding: 0 22px;
-}
-.sign-in-login[aria-busy="true"] {
-  cursor: progress;
-}
-.sign-in-copy {
-  display: flex;
-}
-.sign-in-copy-trigger.btn-pill {
-  height: 42px;
-  padding: 0 15px;
-  gap: 8px;
-}
-.sign-in-chevron {
-  color: var(--color-text-dim);
-  transition: transform 160ms ease-out;
-}
-.sign-in-copy-trigger[aria-expanded="true"] {
-  background: var(--color-surface-2);
-}
-.sign-in-copy-trigger[aria-expanded="true"] .sign-in-chevron {
-  transform: rotate(180deg);
-}
-.sign-in-caption {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  align-items: center;
-  gap: 6px 12px;
-  margin-top: 15px;
-}
-.sign-in-caption p {
-  margin: 0;
-  color: var(--color-text-dim);
-  font-size: 11.5px;
-  line-height: 1.5;
-}
-.sign-in-help-trigger {
-  display: inline-flex;
-  gap: 4px;
-  align-items: center;
-  padding: 3px 0;
-  border: 0;
-  background: none;
-  color: var(--color-text);
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.sign-in-help-trigger[aria-expanded="true"] svg {
-  transform: rotate(180deg);
-}
-.sign-in-dropdown {
-  position: absolute;
-  top: calc(100% + 10px);
-  right: 0;
-  z-index: 60;
-  width: min(340px, 100%);
-  padding: 16px 8px 8px;
-  border-radius: 14px;
-  background: var(--color-popover-solid);
-  box-shadow:
-    0 14px 44px rgba(0, 0, 0, 0.42),
-    0 0 0 1px var(--color-border);
-  text-align: left;
-  animation: sign-in-dropdown-enter 150ms cubic-bezier(0.23, 1, 0.32, 1);
-}
-.sign-in-dropdown-heading {
-  padding: 0 8px 12px;
-}
-.sign-in-dropdown-heading h3 {
-  margin: 0 0 4px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--color-text-hi);
-}
-.sign-in-dropdown-heading p {
-  margin: 0;
-  font-size: 11.5px;
-  line-height: 1.6;
-  color: var(--color-text-dim);
-}
-.sign-in-dropdown-links {
-  display: grid;
-  gap: 2px;
-}
-.sign-in-dropdown-row {
-  display: flex;
-  align-items: center;
-  border-radius: 8px;
-}
-.sign-in-copy-link {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  padding: 12px 8px;
-  border: 0;
-  border-radius: 8px;
-  background: none;
-  text-align: left;
-  color: var(--color-text-hi);
-  font: inherit;
-  cursor: pointer;
-}
-.sign-in-tab-icon {
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-  width: 30px;
-  height: 34px;
-  color: var(--color-text-dim);
-}
-.sign-in-link-label {
-  flex: 1;
-  min-width: 0;
-  display: grid;
-  gap: 4px;
-}
-.sign-in-link-label strong {
-  font-size: 12.5px;
-  font-weight: 600;
-}
-.sign-in-link-label > span {
-  color: var(--color-text-dim);
-  font-size: 10.5px;
-  line-height: 1.3;
-}
-.sign-in-copy-label {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  color: var(--color-text-dim);
-  font-size: 10.5px;
-}
-.sign-in-open-link {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 34px;
-  margin-right: 4px;
-  border: 0;
-  border-radius: 7px;
-  color: var(--color-text-dim);
-  background: none;
-  cursor: pointer;
-}
-.sign-in-copy-link:disabled,
-.sign-in-open-link:disabled {
-  cursor: default;
-  opacity: 0.45;
-}
-.sign-in-dropdown-footer {
-  margin-top: 6px;
-  padding: 6px 0 0;
-  border-top: 1px solid var(--color-border);
-}
-.sign-in-copy-both {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  width: 100%;
-  min-height: 36px;
-  border: 0;
-  border-radius: 8px;
-  background: none;
-  color: var(--color-text);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-}
-.sign-in-preparing {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  margin: 10px 0;
-  font-size: 12px;
-  color: var(--color-text-dim);
-}
-.sign-in-copy-message {
-  margin: 0;
-  padding: 4px 8px 8px;
-  color: var(--color-text);
-  font-size: 11.5px;
-  line-height: 1.6;
-}
-.sign-in-copy-message:empty {
-  display: none;
-}
-.sign-in-manual-link {
-  width: calc(100% - 16px);
-  min-width: 0;
-  margin: 0 8px 8px;
-  padding: 8px;
-  border: 1px solid var(--color-border);
-  border-radius: 6px;
-  background: var(--color-surface);
-  color: var(--color-text);
-  font: inherit;
-  font-size: 11px;
-  user-select: text;
-  -webkit-user-select: text;
-}
-.sign-in-help {
-  margin-top: 26px;
-  padding: 20px;
-  border: 1px solid var(--color-border);
-  border-radius: 14px;
-  background: var(--color-surface);
-  text-align: left;
-}
-.sign-in-help-heading {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 18px;
-}
-.sign-in-help-heading h3 {
-  margin: 0;
-  color: var(--color-text-hi);
-  font-size: 13px;
-  font-weight: 600;
-}
-.sign-in-help-close {
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-  width: 24px;
-  height: 24px;
-  border: 0;
-  border-radius: 6px;
-  background: none;
-  color: var(--color-text-dim);
-  cursor: pointer;
-}
-.sign-in-steps {
-  display: grid;
-  gap: 16px;
-  margin: 0;
-  padding-left: 20px;
-  list-style: decimal;
-}
-.sign-in-steps li {
-  padding-left: 5px;
-}
-.sign-in-steps li::marker {
-  color: var(--color-text-dim);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-}
-.sign-in-steps strong {
-  color: var(--color-text);
-  font-size: 12px;
-  font-weight: 600;
-}
-.sign-in-steps p {
-  margin: 4px 0 0;
-  color: var(--color-text-dim);
-  font-size: 12px;
-  line-height: 1.7;
-}
-.sign-in-app-name {
-  color: var(--color-text);
-  font-weight: 500;
-  white-space: nowrap;
-}
-.sign-in-help-note {
-  margin: 18px 0 0;
-  padding-top: 14px;
-  border-top: 1px solid var(--color-border);
-  color: var(--color-text-dim);
-  font-size: 11px;
-  line-height: 1.7;
-}
-.sign-in-copy-link:focus-visible,
-.sign-in-open-link:focus-visible,
-.sign-in-copy-both:focus-visible,
-.sign-in-help-trigger:focus-visible,
-.sign-in-help-close:focus-visible,
-.sign-in-manual-link:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
-}
-@media (hover: hover) {
-  .sign-in-copy-link:hover:not(:disabled),
-  .sign-in-open-link:hover:not(:disabled),
-  .sign-in-copy-both:hover,
-  .sign-in-help-close:hover {
-    background: var(--color-hover);
+/* display type: tight leading, negative tracking as it grows */
+.si-title {
+    margin: 0;
     color: var(--color-text-hi);
-  }
-  .sign-in-help-trigger:hover {
-    color: var(--color-text-hi);
-  }
+    font-size: clamp(28px, 3.6vw, 36px);
+    font-weight: 800;
+    line-height: 1.06;
+    letter-spacing: -0.032em;
+    text-wrap: balance;
 }
-@keyframes sign-in-dropdown-enter {
-  from {
-    opacity: 0;
-    transform: translateY(-4px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .sign-in-dropdown {
-    animation: none;
-  }
-  .sign-in-chevron {
-    transition: none;
-  }
-}
-@media (max-width: 420px) {
-  .sign-in-content {
-    padding-right: 0;
-    padding-left: 0;
-  }
-  .sign-in-help {
-    padding: 16px;
-  }
-  .sign-in-login.btn-primary {
-    padding: 0 16px;
-  }
-  .sign-in-copy-trigger.btn-pill {
-    padding: 0 12px;
-  }
+.si-sub {
+    margin: 12px 0 0;
+    max-width: 340px;
+    color: var(--color-text);
+    font-size: 14px;
+    line-height: 1.55;
+    text-wrap: pretty;
 }
 
-/* Apple Music: a second, quieter way in under the Spotify actions */
-.sign-in-apple {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  margin-top: 16px;
+.si-options {
+    width: 100%;
+    margin-top: 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    text-align: left;
 }
-.sign-in-or {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  color: var(--color-text-dim);
-  font-size: 11px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+.si-option {
+    display: flex;
+    flex-direction: column;
 }
-.sign-in-or::before,
-.sign-in-or::after {
-  content: "";
-  flex: 1;
-  height: 1px;
-  background: rgba(255, 255, 255, 0.08);
+
+/* a way in: the app's card surface as one pressable row */
+.si-service {
+    width: 100%;
+    min-height: 64px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 12px 16px 12px 12px;
+    border: 1px solid var(--color-border);
+    border-radius: 16px;
+    background: var(--color-surface);
+    color: var(--color-text-hi);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition:
+        transform 160ms var(--ease-out),
+        background-color 160ms ease,
+        border-color 160ms ease,
+        opacity 200ms ease;
 }
-.sign-in-apple-login.btn-pill {
-  height: 42px;
-  padding: 0 18px;
-  gap: 8px;
+/* feedback on the press itself */
+.si-service:active:not(:disabled) {
+    transform: scale(0.97);
 }
-.sign-in-apple-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
+.si-service:disabled {
+    cursor: default;
 }
-.sign-in-apple-waiting {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--color-text-secondary, var(--color-text-dim));
-  font-size: 12.5px;
+.si-service[data-dimmed] {
+    opacity: 0.45;
 }
-.sign-in-apple-waiting svg {
-  animation: sign-in-spin 0.9s linear infinite;
+.si-service[aria-busy="true"] {
+    cursor: progress;
+    border-color: rgba(129, 154, 241, 0.4);
+    background: rgba(88, 115, 216, 0.08);
 }
-.sign-in-apple-cancel.btn-pill {
-  height: 34px;
-  padding: 0 14px;
+@media (hover: hover) and (pointer: fine) {
+    .si-service:hover:not(:disabled) {
+        background: rgba(255, 255, 255, 0.07);
+        border-color: rgba(255, 255, 255, 0.14);
+    }
+    /* the arrow leans toward where the click goes */
+    .si-service:hover:not(:disabled) .si-chevron {
+        transform: translateX(2px);
+        color: var(--color-text-hi);
+    }
 }
-@keyframes sign-in-spin {
-  to { transform: rotate(360deg); }
+
+/* the service's mark, tinted in its own colour so it is known at a glance */
+.si-mark {
+    width: 38px;
+    height: 38px;
+    flex: none;
+    display: grid;
+    place-items: center;
+    border-radius: 11px;
 }
+.si-mark {
+    background: rgba(255, 255, 255, 0.06);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+.si-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    /* a state change blurs through instead of cutting between words */
+    animation: si-swap 220ms var(--ease-out);
+}
+.si-name {
+    font-size: 14.5px;
+    font-weight: 650;
+    letter-spacing: -0.012em;
+}
+.si-detail {
+    color: var(--color-text-dim);
+    font-size: 12px;
+    line-height: 1.4;
+}
+.si-end {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 20px;
+    color: var(--color-text-dim);
+}
+.si-chevron {
+    transition: transform 160ms var(--ease-out), color 160ms ease;
+}
+.si-spin {
+    color: var(--color-accent-hover);
+    animation: si-spin 0.8s linear infinite;
+}
+
+.si-error {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    margin: 8px 6px 0;
+    color: var(--color-danger);
+    font-size: 12.5px;
+    line-height: 1.45;
+    user-select: text;
+    -webkit-user-select: text;
+    animation: si-error-in 200ms var(--ease-out);
+}
+.si-error svg {
+    flex: none;
+    margin-top: 2px;
+}
+
+/* first run: the pieces arrive in reading order as one wave, the steps
+   shrinking as it goes (0, 60, 110, 150, 180ms) */
+.si-in {
+    animation: si-rise 450ms var(--ease-out) both;
+    animation-delay: calc(var(--i, 0) * 65ms - var(--i, 0) * (var(--i, 0) - 1) * 2.5ms);
+}
+.si-logo.si-in {
+    animation-name: si-rise-logo;
+}
+
+@keyframes si-rise {
+    from { opacity: 0; transform: translateY(8px); }
+}
+@keyframes si-rise-logo {
+    from { opacity: 0; transform: scale(0.96); }
+}
+@keyframes si-swap {
+    from { opacity: 0; filter: blur(3px); }
+}
+@keyframes si-error-in {
+    from { opacity: 0; transform: translateY(-4px); }
+}
+@keyframes si-spin {
+    to { transform: rotate(360deg); }
+}
+@keyframes si-fade {
+    from { opacity: 0; }
+}
+
+/* fewer and gentler, not none: no movement, the fades stay */
 @media (prefers-reduced-motion: reduce) {
-  .sign-in-apple-waiting svg { animation: none; }
+    .si-in,
+    .si-logo.si-in {
+        animation: si-fade 200ms ease both;
+        animation-delay: 0ms;
+    }
+    .si-text { animation: si-fade 150ms ease; }
+    .si-error { animation: si-fade 150ms ease; }
+    .si-spin { animation-duration: 2.4s; }
+    .si-service,
+    .si-chevron { transition: background-color 160ms ease, border-color 160ms ease, opacity 200ms ease; }
+    .si-service:active:not(:disabled) { transform: none; }
 }

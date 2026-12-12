@@ -6,7 +6,6 @@ import { useLocation, useNavigate } from "react-router-dom";
 import {
   ChevronLeft, ChevronRight,
   User, Users, Settings, LogOut, LogIn, RefreshCw,
-  Queue, Captions, Devices,
   PanelLeft, PanelLeftClose,
 } from "@/lib/icons";
 import { useAccounts, useAuth } from "../../hooks/useAuth";
@@ -453,23 +452,14 @@ export function WindowCaptionControls() {
    never slides under the buttons. */
 export function TitleBar() {
   const navigate = useNavigate();
-  const lyricsOpen = usePlayerStore((s) => s.lyricsOpen);
-  const toggleLyrics = usePlayerStore((s) => s.toggleLyrics);
-  const queueOpen = usePlayerStore((s) => s.queueOpen);
-  const toggleQueue = usePlayerStore((s) => s.toggleQueue);
   const friendsOpen = usePlayerStore((s) => s.friendsOpen);
   const toggleFriends = usePlayerStore((s) => s.toggleFriends);
   const isAppleAccount = useIsApple();
-  // friend activity and Connect devices are Spotify's
+  // friend activity is Spotify's
   const showFriends = usePrefsStore((s) => s.showFriends) && !isAppleAccount;
-  const hasTrack = usePlayerStore((s) => s.currentTrack !== null);
   const sidebarCollapsed = useUIStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useUIStore((s) => s.toggleSidebar);
   const macSimulated = useUIStore((s) => s.macSimulated);
-  const activeDevice = usePlayerStore((s) => s.activeDevice);
-  const isRemotePlayback = usePlayerStore((s) => s.isRemotePlayback);
-  const devicesOpen = usePlayerStore((s) => s.devicesOpen);
-  const toggleDevices = usePlayerStore((s) => s.toggleDevices);
   const { back: canGoBack, forward: canGoForward } = useHistoryEdges();
 
   const macChrome = isMac || macSimulated;
@@ -538,8 +528,9 @@ export function TitleBar() {
 
       <TopSearch />
 
-      {/* lyrics and queue share the right rail, so they are one group. where
-          the sound comes out is a different question, past the divider. */}
+      {/* Lyrics, queue and devices live in the player bar now, next to the
+          music they act on, as in the Music app. Friend activity is social,
+          not playback, so it stays up here. */}
       <div
         data-tauri-drag-region
         style={{
@@ -550,53 +541,19 @@ export function TitleBar() {
           paddingRight: macChrome ? 12 : CAPTION_W + 8,
         }}
       >
-        <div className="tb-capsule">
-          <CapsuleButton
-            label={!hasTrack ? "Play a song to see lyrics" : lyricsOpen ? "Hide lyrics" : "Lyrics"}
-            onClick={toggleLyrics}
-            on={lyricsOpen}
-            off={!hasTrack}
-            aria-label="Lyrics"
-            aria-pressed={lyricsOpen}
-          >
-            <Captions size={17} strokeWidth={1.75} active={lyricsOpen} />
-          </CapsuleButton>
-
-          <CapsuleButton
-            label={queueOpen ? "Hide queue" : "Queue"}
-            onClick={toggleQueue}
-            on={queueOpen}
-            aria-label="Queue"
-            aria-pressed={queueOpen}
-          >
-            <Queue size={17} strokeWidth={1.75} active={queueOpen} />
-          </CapsuleButton>
-
-          {showFriends && <CapsuleButton
-            label={friendsOpen ? "Hide friend activity" : "Friend activity"}
-            onClick={toggleFriends}
-            on={friendsOpen}
-            aria-label="Friend activity"
-            aria-pressed={friendsOpen}
-          >
-            <Users size={17} strokeWidth={1.75} active={friendsOpen} />
-          </CapsuleButton>}
-
-          {!isAppleAccount && <span className="tb-sep" aria-hidden />}
-
-          {!isAppleAccount && <CapsuleButton
-            label={isRemotePlayback && activeDevice ? `Playing on ${activeDevice.name}` : devicesOpen ? "Hide devices" : "Devices"}
-            onClick={toggleDevices}
-            on={devicesOpen && !isRemotePlayback}
-            tone={isRemotePlayback ? "remote" : undefined}
-            align="end"
-            aria-label="Devices"
-            aria-expanded={devicesOpen}
-            data-devices-trigger="true"
-          >
-            <Devices size={17} strokeWidth={1.75} active={devicesOpen || isRemotePlayback} />
-          </CapsuleButton>}
-        </div>
+        {showFriends && (
+          <div className="tb-capsule">
+            <CapsuleButton
+              label={friendsOpen ? "Hide friend activity" : "Friend activity"}
+              onClick={toggleFriends}
+              on={friendsOpen}
+              aria-label="Friend activity"
+              aria-pressed={friendsOpen}
+            >
+              <Users size={17} strokeWidth={1.75} active={friendsOpen} />
+            </CapsuleButton>
+          </div>
+        )}
       </div>
     </div>
   );

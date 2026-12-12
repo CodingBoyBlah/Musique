@@ -95,11 +95,11 @@ export function useAuth() {
     retry: 2,
   });
 
-  const { mutate: login } = useMutation({
+  const { mutate: login, error: loginErr } = useMutation({
     mutationFn: (openBrowser: boolean) => loginSession(qc, openBrowser),
     onError: (err) => { console.error("[auth] login failed:", err); toast.error(errMsg(err)); },
   });
-  const { mutate: loginApple } = useMutation({
+  const { mutate: loginApple, error: appleErr } = useMutation({
     mutationFn: () => appleLoginSession(qc),
     onError: (err) => {
       const message = errMsg(err);
@@ -127,6 +127,9 @@ export function useAuth() {
     loginApple: () => loginApple(),
     cancelAppleLogin: () => { void appleCancelSignIn(); },
     loggingIn: store.phase === "login", loggingOut: store.phase === "logout",
+    /** Why the last sign-in from this hook failed (cleared by the next try). */
+    loginError: loginErr ? errMsg(loginErr) : null,
+    appleLoginError: appleErr && !/cancelled/i.test(errMsg(appleErr)) ? errMsg(appleErr) : null,
   };
 }
 
