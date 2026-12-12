@@ -10,6 +10,8 @@ import { FriendsPanel } from "./FriendsPanel";
 import { LyricsPanel } from "./LyricsPanel";
 import { QuitConfirm as QuitConfirmView } from "../ui/QuitConfirm";
 import { Toaster as ToasterView } from "../ui/Toaster";
+import { FolderDialogs } from "../ui/FolderDialogs";
+import { CreatePlaylistDialog } from "../ui/CreatePlaylistDialog";
 import { Immersive as ImmersiveView } from "./Immersive";
 import { AddToPlaylistModal as AddToPlaylistView } from "../ui/AddToPlaylistModal";
 import { CreditsModal as CreditsView } from "../ui/CreditsModal";
@@ -392,6 +394,7 @@ export default function Layout() {
     if (!slideRef.current && to === landedRef.current && entering === shownRef.current) return;
     shownRef.current = entering;
     const token = ++slideToken.current;
+    leftSlideRef.current?.finish();
 
     // after the commit, before the frame is painted: the JS-columned grids
     // re-render synchronously inside the pin, which React refuses mid-commit
@@ -507,6 +510,120 @@ export default function Layout() {
     slideRef.current?.anims.forEach((a) => a.cancel());
   }, []);
 
+  /* The sidebar folds and unfolds the same way: never by animating its width.
+
+     The rail's width decides the card's, so tweening it re-laid out and
+     repainted the whole page every frame. Now the row changes in one frame -
+     at the start of a fold (the card widens under the rail, whose labels stay
+     put until the edge has passed them) and at the end of an unfold (the
+     unfolded rail sits under the card, and the card settles to the room that
+     is left). In between the card's LEFT edge travels as a clip: the same
+     mover / counter pair as the right rail, moved the other way, `capLeft`
+     drawing the corner it cuts off. The top bar and the page are FLIPped from
+     where they were to where they land (lib/railReflow), the player bar
+     glides to the new centre, grids are pinned (lib/railFlip). */
+  const [narrow, setNarrow] = useState(() => typeof window !== "undefined" && window.innerWidth < 768);
+  useEffect(() => {
+    const mql = window.matchMedia("(max-width: 767px)");
+    const on = (e: MediaQueryListEvent) => setNarrow(e.matches);
+    mql.addEventListener("change", on);
+    return () => mql.removeEventListener("change", on);
+  }, []);
+  const sideW = sidebarCollapsed || narrow ? collapsedSidebarW : 232;
+  const [sideLanded, setSideLanded] = useState(sideW);
+  const sideSlotRef = useRef<HTMLDivElement>(null);
+  const columnRef = useRef<HTMLDivElement>(null);
+  const titleRef = useRef<HTMLDivElement>(null);
+  const capLeftRef = useRef<HTMLDivElement>(null);
+  const sideLandedRef = useRef(sideW);
+  const sideToggleRef = useRef(sidebarCollapsed);
+  const leftSlideRef = useRef<{ finish: () => void } | null>(null);
+
+  useLayoutEffect(() => {
+    const from = sideLandedRef.current;
+    const to = sideW;
+    // only the toggle slides; crossing the narrow-window width just snaps
+    const toggled = sideToggleRef.current !== sidebarCollapsed;
+    sideToggleRef.current = sidebarCollapsed;
+    leftSlideRef.current?.finish();
+    if (from === to) return;
+    const els = [sideSlotRef, slotRef, moverRef, counterRef, capLeftRef, shadowRef, dockRef, mainRef, columnRef, titleRef].map((r) => r.current);
+    const snap = () => {
+      if (sideSlotRef.current) sideSlotRef.current.style.width = `${to}px`;
+      sideLandedRef.current = to;
+      setSideLanded(to);
+    };
+    // the right rail mid-slide owns the card's edge; don't fight it
+    if (!toggled || reduceRef.current || slideRef.current || els.some((el) => !el)) {
+      snap();
+      return;
+    }
+    const [sideSlot, slot, mover, counter, capLeft, shadow, dock, main, column, title] = els as HTMLElement[];
+    const unfolding = to > from;
+    const d = Math.abs(to - from);
+    const ms = (unfolding ? RAIL_OPEN_S : RAIL_CLOSE_S) * 1000;
+    const opts: KeyframeAnimationOptions = { duration: ms, easing: RAIL_EASE_CSS, fill: "forwards" };
+
+    const page = snapshotPage(main);
+    const bar = snapshotPage(title);
+    const unpin = pinRailGrids(main, unfolding ? -d : 0, ms, () => {
+      // the one layout change at the start: a fold hands the room to the card
+      // now (an unfold changes nothing until it lands)
+      sideSlot.style.width = `${Math.min(from, to)}px`;
+      main.style.overflowAnchor = "none";
+      slot.dataset.slidingLeft = "";
+    });
+    measurePage(page, "wide");
+    measurePage(bar, "wide");
+    if (unfolding) {
+      // the row as it will be once the rail has unfolded, read and put back
+      // in the same frame
+      const top = main.scrollTop;
+      column.style.paddingLeft = `${d}px`;
+      measurePage(page, "landing");
+      measurePage(bar, "landing");
+      column.style.paddingLeft = "";
+      main.scrollTop = top;
+    } else {
+      for (const n of [...page.nodes, ...bar.nodes]) n.landing = n.wide;
+    }
+
+    // the card's left edge, from where it is to where it lands, as an offset
+    // from the wide layout the slide runs in
+    const a0 = unfolding ? 0 : d;
+    const a1 = unfolding ? d : 0;
+    const w = slot.getBoundingClientRect().width || 1;
+    const slideX = (el: HTMLElement, x0: number, x1: number) =>
+      el.animate([{ transform: `translateX(${x0}px)` }, { transform: `translateX(${x1}px)` }], opts);
+    const anims = [
+      slideX(mover, a0, a1),
+      slideX(counter, -a0, -a1),
+      slideX(capLeft, a0, a1),
+      shadow.animate(
+        [{ transform: `translateX(${a0}px) scaleX(${(w - a0) / w})` }, { transform: `translateX(${a1}px) scaleX(${(w - a1) / w})` }],
+        opts,
+      ),
+      slideX(dock, a0 / 2, a1 / 2),
+      ...playPage(page, opts),
+      ...playPage(bar, opts),
+    ];
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      sideSlot.style.width = `${to}px`;
+      main.style.overflowAnchor = "";
+      delete slot.dataset.slidingLeft;
+      for (const a of anims) a.cancel();
+      unpin();
+      leftSlideRef.current = null;
+      sideLandedRef.current = to;
+      setSideLanded(to);
+    };
+    leftSlideRef.current = { finish };
+    anims[0].finished.then(finish, () => {});
+  }, [sideW, sidebarCollapsed]);
+
   /* `trim_memory` used to fire 1.5s after every navigation. That call empties
      the working set of this process and of every WebView2 child, so it landed
      right as the user was reading and scrolling the page they had just opened,
@@ -536,6 +653,23 @@ export default function Layout() {
     window.addEventListener("keydown", onPrefsKey);
     return () => window.removeEventListener("keydown", onPrefsKey);
   }, [navigate]);
+
+  /* Shift+Cmd+F (Ctrl+Shift+F off the Mac) toggles the full-screen player,
+     the Music app's own key for it. Instant, no extra motion: a key is
+     pressed far too often to wait on a flourish, and the overlay's own fade
+     is all the transition it needs. */
+  useEffect(() => {
+    function onImmersiveKey(e: KeyboardEvent) {
+      const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+      if (!mod || !e.shiftKey || e.altKey || e.key.toLowerCase() !== "f" || e.repeat) return;
+      const st = usePlayerStore.getState();
+      if (!st.currentTrack && !st.immersiveOpen) return;
+      e.preventDefault();
+      st.toggleImmersive();
+    }
+    window.addEventListener("keydown", onImmersiveKey);
+    return () => window.removeEventListener("keydown", onImmersiveKey);
+  }, []);
 
   // Ctrl+K lives with the search field in the top bar (TopSearch).
   // Ctrl+Shift+M (fake mac chrome) is a dev-only layout aid
@@ -589,13 +723,17 @@ export default function Layout() {
         }}
         ref={shellRef}
       >
-        {/* the sidebar runs the full height of the window */}
-        <Sidebar />
+        {/* the sidebar runs the full height of the window. Its slot is the
+            room it takes in the row; while it unfolds the wider rail sits
+            under the card, which is stacked above it */}
+        <div ref={sideSlotRef} style={{ width: sideLanded, flexShrink: 0, position: "relative", zIndex: 0, display: "flex" }}>
+          <Sidebar />
+        </div>
 
         {/* everything right of the sidebar: the top bar on the OS material,
             and under it the page card plus the lyrics / queue rail */}
-        <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}>
-          <div style={{ flexShrink: 0, position: "relative", zIndex: 20 }}>
+        <div ref={columnRef} style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", position: "relative", zIndex: 1 }}>
+          <div ref={titleRef} style={{ flexShrink: 0, position: "relative", zIndex: 20 }}>
             <TitleBar />
           </div>
 
@@ -779,6 +917,7 @@ export default function Layout() {
               {/* the rounded corner and hairline of the card's right edge
                   while the mover's clip stands in for it */}
               <div ref={capRef} className="card-cap" aria-hidden />
+              <div ref={capLeftRef} className="card-cap-left" aria-hidden />
             </div>
 
             {/* Right rail. The spacer is the room the panel takes in the row
@@ -829,6 +968,8 @@ export default function Layout() {
       <QuitConfirm />
       <AddToPlaylistModal />
       <CreditsModal />
+      <FolderDialogs />
+      <CreatePlaylistDialog />
       <YtMatchModal />
       <WidevineSetup />
       <Toaster />

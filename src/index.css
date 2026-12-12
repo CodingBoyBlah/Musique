@@ -105,6 +105,26 @@
         sans-serif;
 }
 
+/* Settings -> Appearance -> Font: System. The platform's own UI face instead
+   of the bundled Host Grotesk / Inter (macOS always uses its system face). */
+:root[data-font="system"][data-os="windows"] {
+    --font-ui:
+        "Segoe UI Variable Text",
+        "Segoe UI Variable",
+        "Segoe UI",
+        system-ui,
+        sans-serif;
+}
+:root[data-font="system"][data-os="linux"] {
+    --font-ui:
+        system-ui,
+        Cantarell,
+        "Noto Sans",
+        Ubuntu,
+        "DejaVu Sans",
+        sans-serif;
+}
+
 * {
     box-sizing: border-box;
     margin: 0;
@@ -512,6 +532,68 @@ input[type="range"].vol:hover::-webkit-slider-thumb {
 .imm-close:focus-visible {
     outline: 2px solid rgba(255, 255, 255, 0.7);
     outline-offset: 2px;
+}
+
+/* Immersive "Classic": the controls set under the framed cover (ClassicDeck).
+   Kept here, apart from the dock's .pb-* rules, so neither can restyle the
+   other by accident. */
+.imm-deck-title {
+    font-size: clamp(15px, 0.6rem + 0.5vw, 19px);
+    font-weight: 700;
+    line-height: 1.25;
+    letter-spacing: -0.012em;
+    color: #fff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.imm-deck-sub {
+    margin-top: 2px;
+    font-size: clamp(13px, 0.5rem + 0.4vw, 16px);
+    font-weight: 500;
+    line-height: 1.3;
+    color: rgba(255, 255, 255, 0.62);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.imm-deck-more {
+    flex-shrink: 0;
+    background: rgba(255, 255, 255, 0.08);
+}
+/* the line reads as a real progress bar here, not the dock's hairline */
+.imm-deck .scrub-track {
+    transform: scaleY(0.7);
+}
+.imm-deck .scrub[data-active] .scrub-track {
+    transform: none;
+}
+.imm-deck-times {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 4px;
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1;
+    color: rgba(255, 255, 255, 0.55);
+}
+/* the transport spans the cover's width: modes at the edges, play centred */
+.imm-deck .pb-transport {
+    width: 100%;
+    justify-content: space-between;
+}
+.imm-deck .pb-transport[data-large] {
+    padding: 0 2px;
+}
+/* No accent colour anywhere in the immersive view: the room is lit by the
+   record, and the app's accent fought it. Re-pointing the tokens covers every
+   control inside it at once (a mode that is on keeps its plate, in white;
+   focus rings go white too). Popovers portal out of this and keep theirs. */
+.imm-root {
+    --color-accent: #fff;
+    --color-accent-hover: #fff;
+    --color-accent-text: #fff;
+    --color-accent-dim: rgba(255, 255, 255, 0.16);
 }
 
 .lyr-scroll::-webkit-scrollbar {

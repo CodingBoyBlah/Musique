@@ -64,9 +64,19 @@ const VOLUME_HORN =
 const REPEAT = "M17 3l3 3-3 3M20 6H8a4 4 0 0 0-4 4v1M7 21l-3-3 3-3M4 18h12a4 4 0 0 0 4-4v-1";
 const PANEL = rrect(3, 4, 18, 16, 3) + "M9.5 4v16";
 // monitor with a phone in front. the monitor's edges stop short of the phone
-const DEVICES_MONITOR = "M12.5 15H4.5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2v1";
-const DEVICES_PHONE = rrect(14.5, 9.5, 7, 11, 1.8);
-const QUEUE_PLAY = "M4 5.2v4.6a.6.6 0 0 0 .9.5l3.7-2.3a.6.6 0 0 0 0-1L4.9 4.7a.6.6 0 0 0-.9.5z";
+const DEVICES_MONITOR = "M12 16H5a2.5 2.5 0 0 1-2.5-2.5v-7A2.5 2.5 0 0 1 5 4h11a2.5 2.5 0 0 1 2.5 2.5V8";
+const DEVICES_STAND = "M8.5 16v3.5M6 19.5h5";
+const DEVICES_PHONE = rrect(14.5, 10, 7, 10.5, 2);
+// up next: a small play marker heading a bulleted list, rows on an even 6
+const QUEUE_PLAY = "M4 4.1v3.8a.5.5 0 0 0 .77.42l2.9-1.9a.5.5 0 0 0 0-.84l-2.9-1.9A.5.5 0 0 0 4 4.1z";
+const QUEUE_ROWS = "M11 6h9.5M11 12h9.5M11 18h9.5" + dot(5.2, 12) + dot(5.2, 18);
+// lyrics: a speech bubble holding a pair of closing quotes, as the Music app
+// marks lyrics. reads as words being sung, not as a caption/subtitle track
+const LYRICS_BUBBLE =
+  "M8 17H7.5a4 4 0 0 1-4-4V7.5a4 4 0 0 1 4-4h9a4 4 0 0 1 4 4V13a4 4 0 0 1-4 4h-4.3l-3.4 2.85a.6.6 0 0 1-1-.46z";
+// heavy enough to stay quotes at 20px on a 1x screen (thinner ones read as a face)
+const LYRICS_QUOTES =
+  circle(9.3, 9.2, 1) + "M10.3 9.2c0 1.7-.7 2.8-2 3.5" + circle(14.7, 9.2, 1) + "M15.7 9.2c0 1.7-.7 2.8-2 3.5";
 const STATS_FRAME = rrect(3, 3.5, 18, 17, 4.5);
 const STATS_BARS = "M8 16.5v-3M12 16.5V8M16 16.5v-5.5";
 const EYE = "M2.5 12C4.5 7.8 8 5.5 12 5.5s7.5 2.3 9.5 6.5c-2 4.2-5.5 6.5-9.5 6.5S4.5 16.2 2.5 12z";
@@ -85,7 +95,8 @@ export const iconPaths = {
   ChevronLeft: "M14.5 6l-6 6 6 6",
   ChevronRight: "M9.5 6l6 6-6 6",
   Clock: circle(12, 12, 9) + "M12 7.5V12l3 2",
-  Devices: DEVICES_MONITOR + "M8.5 15v3.5M6 18.5h5" + DEVICES_PHONE + "M17.5 17.5h1",
+  Moon: "M20 14.2A8.2 8.2 0 1 1 9.8 4a6.6 6.6 0 0 0 10.2 10.2z",
+  Devices: DEVICES_MONITOR + DEVICES_STAND + DEVICES_PHONE,
   Disc3: circle(12, 12, 9) + circle(12, 12, 2.5) + "M6.5 12A5.5 5.5 0 0 1 12 6.5",
   Eye: EYE + circle(12, 12, 3),
   EyeOff: EYE + "M3.5 3.5l17 17",
@@ -94,6 +105,8 @@ export const iconPaths = {
     circle(12, 12, 9) + "M3 12h18" +
     "M12 3c-2.5 2.5-3.8 5.6-3.8 9s1.3 6.5 3.8 9c2.5-2.5 3.8-5.6 3.8-9S14.5 5.5 12 3z",
   GripVertical: dot(9, 6) + dot(15, 6) + dot(9, 12) + dot(15, 12) + dot(9, 18) + dot(15, 18),
+  // a drive: the body split by one seam, two status lights in the lower bay
+  HardDrive: rrect(3, 5, 18, 14, 3.5) + "M3 12.5h18M7.5 15.75h.01M10.5 15.75h.01",
   Heart:
     "M12 20.25C6.8 17.2 3.5 13.6 3.5 9.6A4.6 4.6 0 0 1 12 7.2a4.6 4.6 0 0 1 8.5 2.4c0 4-3.3 7.6-8.5 10.65z",
   Home:
@@ -113,6 +126,7 @@ export const iconPaths = {
   Loader2: "M20.5 12A8.5 8.5 0 1 1 12 3.5",
   LogIn: "M14 4h3.5A2.5 2.5 0 0 1 20 6.5v11a2.5 2.5 0 0 1-2.5 2.5H14M10 8l4 4-4 4M14 12H3.5",
   LogOut: "M10 4H6.5A2.5 2.5 0 0 0 4 6.5v11A2.5 2.5 0 0 0 6.5 20H10M16 8l4 4-4 4M20 12H9.5",
+  Lyrics: LYRICS_BUBBLE + LYRICS_QUOTES,
   Maximize2: "M14.5 3.5h6v6M20.5 3.5 14 10M9.5 20.5h-6v-6M3.5 20.5 10 14",
   Minimize2: "M14 4v6h6M14 10l6.5-6.5M10 20v-6H4M10 14l-6.5 6.5",
   Mic: rrect(9, 3, 6, 11, 3) + "M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7",
@@ -131,7 +145,7 @@ export const iconPaths = {
   PinOff: "M12 16v5M8.5 3.5h7M14.5 3.5v5.2l3 3.3v2.5h-3M9.5 6.5v2.2l-3 3.3v2.5h8M3.5 3.5l17 17",
   Play: "M7 5.4a1.2 1.2 0 0 1 1.8-1.04l10.4 6.6a1.2 1.2 0 0 1 0 2.08l-10.4 6.6A1.2 1.2 0 0 1 7 18.6z",
   Plus: "M12 5v14M5 12h14",
-  Queue: QUEUE_PLAY + "M12 7.5h8.5M3.5 13.5h17M3.5 19h17",
+  Queue: QUEUE_PLAY + QUEUE_ROWS,
   Radio:
     circle(12, 12, 2) +
     "M8.46 8.46a5 5 0 0 0 0 7.08M15.54 8.46a5 5 0 0 1 0 7.08M5.64 5.64a9 9 0 0 0 0 12.72M18.36 5.64a9 9 0 0 1 0 12.72",
@@ -151,6 +165,9 @@ export const iconPaths = {
     "M16.5 3.5 20 7l-3.5 3.5M16.5 13.5 20 17l-3.5 3.5" +
     "M3.5 7h3.2a4 4 0 0 1 3.3 1.7l4 6.6a4 4 0 0 0 3.3 1.7H20" +
     "M3.5 17h3.2a4 4 0 0 0 3.3-1.7M14 8.7A4 4 0 0 1 17.3 7H20",
+  // the Mac transport's back / forward: two triangles nose to tail, no bar
+  Backward: "M20.5 6.6v10.8L12.6 12zM11.9 6.6v10.8L4 12z",
+  Forward: "M3.5 6.6v10.8l7.9-5.4zM12.1 6.6v10.8L20 12z",
   SkipBack: "M19.5 6.2a1.2 1.2 0 0 0-1.85-1l-9 5.8a1.2 1.2 0 0 0 0 2l9 5.8a1.2 1.2 0 0 0 1.85-1zM4.5 5v14",
   SkipForward: "M4.5 6.2a1.2 1.2 0 0 1 1.85-1l9 5.8a1.2 1.2 0 0 1 0 2l-9 5.8a1.2 1.2 0 0 1-1.85-1zM19.5 5v14",
   Smartphone: rrect(6.5, 2.5, 11, 19, 2.5) + "M11 18h2",
@@ -201,9 +218,8 @@ const SOLID: Partial<Record<IconName, Solid>> = {
   },
   Clock: { fill: circle(12, 12, 9), cut: "M12 7.5V12l3 2", edge: circle(12, 12, 9) },
   Devices: {
-    fill: "M12.5 15H4.5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2v1h-5z" + DEVICES_PHONE,
-    cut: "M17.5 17.5h1",
-    edge: DEVICES_MONITOR + "M8.5 15v3.5M6 18.5h5" + DEVICES_PHONE,
+    fill: DEVICES_MONITOR + "h-6.5z" + DEVICES_PHONE,
+    edge: DEVICES_MONITOR + DEVICES_STAND + DEVICES_PHONE,
   },
   Disc3: {
     fill: circle(12, 12, 9) + circle(12, 12, 2.3),
@@ -216,6 +232,11 @@ const SOLID: Partial<Record<IconName, Solid>> = {
     cut: "M3 12h18M12 3c-2.5 2.5-3.8 5.6-3.8 9s1.3 6.5 3.8 9c2.5-2.5 3.8-5.6 3.8-9S14.5 5.5 12 3z",
     edge: circle(12, 12, 9),
   },
+  HardDrive: {
+    fill: rrect(3, 5, 18, 14, 3.5),
+    cut: "M3 12.5h18M7.5 15.75h.01M10.5 15.75h.01",
+    edge: rrect(3, 5, 18, 14, 3.5),
+  },
   Heart: { fill: iconPaths.Heart },
   Home: {
     fill: "M5 9.1 12 3.3l7 5.8v9.4a1.5 1.5 0 0 1-1.5 1.5h-3v-5a1.5 1.5 0 0 0-1.5-1.5h-2a1.5 1.5 0 0 0-1.5 1.5v5h-3A1.5 1.5 0 0 1 5 18.5z",
@@ -223,6 +244,7 @@ const SOLID: Partial<Record<IconName, Solid>> = {
   Info: { fill: circle(12, 12, 9), cut: "M12 11v5.5M12 7.75h.01", edge: circle(12, 12, 9) },
   Laptop: { fill: rrect(4.5, 5, 15, 10.5, 1.5) },
   ListMusic: { fill: circle(17, 17.5, 3) },
+  Lyrics: { fill: LYRICS_BUBBLE, cut: LYRICS_QUOTES, edge: LYRICS_BUBBLE },
   MonitorSpeaker: {
     fill: rrect(2.5, 4.5, 11, 9, 2) + rrect(16, 3.5, 5.5, 17, 2),
     cut: circle(18.75, 14, 1.5) + "M18.75 7h.01",
@@ -337,11 +359,13 @@ export const ChevronDown = createIcon("ChevronDown");
 export const ChevronLeft = createIcon("ChevronLeft");
 export const ChevronRight = createIcon("ChevronRight");
 export const Clock = createIcon("Clock");
+export const Moon = createIcon("Moon");
 export const Devices = createIcon("Devices");
 export const Disc3 = createIcon("Disc3");
 export const Eye = createIcon("Eye");
 export const EyeOff = createIcon("EyeOff");
 export const Folder = createIcon("Folder");
+export const HardDrive = createIcon("HardDrive");
 export const Globe = createIcon("Globe");
 export const GripVertical = createIcon("GripVertical");
 export const Heart = createIcon("Heart");
@@ -356,6 +380,7 @@ export const ListPlus = createIcon("ListPlus");
 export const Loader2 = createIcon("Loader2");
 export const LogIn = createIcon("LogIn");
 export const LogOut = createIcon("LogOut");
+export const Lyrics = createIcon("Lyrics");
 export const Maximize2 = createIcon("Maximize2");
 // the counterpart to Maximize2, which is what opens the immersive view
 export const Minimize2 = createIcon("Minimize2");
@@ -384,6 +409,8 @@ export const Search = createIcon("Search");
 export const Settings = createIcon("Settings");
 export const Share2 = createIcon("Share2");
 export const Shuffle = createIcon("Shuffle");
+export const Backward = createIcon("Backward");
+export const Forward = createIcon("Forward");
 export const SkipBack = createIcon("SkipBack");
 export const SkipForward = createIcon("SkipForward");
 export const Smartphone = createIcon("Smartphone");
@@ -403,9 +430,9 @@ export const VolumeX = createVolumeIcon("VolumeX", "M16.5 9.5l5 5M21.5 9.5l-5 5"
 
 const ICONS: Record<string, LucideIcon> = {
   AlertTriangle, ArrowRight, ArrowUpRight, BarChart, Captions, Cast, Check,
-  ChevronDown, ChevronLeft, ChevronRight, Clock, Devices, Disc3, Eye, EyeOff,
-  Folder, Globe, GripVertical, Heart, Home, Info, Languages, Laptop, Link, Link2,
-  ListMusic, ListPlus, Loader2, LogIn, LogOut, Maximize2, Mic, Minimize2, Minus,
+  ChevronDown, ChevronLeft, ChevronRight, Clock, Moon, Devices, Disc3, Eye, EyeOff,
+  Folder, Globe, GripVertical, HardDrive, Heart, Home, Info, Languages, Laptop, Link, Link2,
+  ListMusic, ListPlus, Loader2, LogIn, LogOut, Lyrics, Maximize2, Mic, Minimize2, Minus,
   MonitorSpeaker, MoreHorizontal, Music, Music2, PanelLeft, PanelLeftClose,
   Pause, Pencil, Pin, PinOff, Play, Plus, Queue, Radio, RefreshCw, Repeat, Repeat1, RotateCcw,
   RotateCw, Search, Settings, Share2, Shuffle, SkipBack, SkipForward,

@@ -23,6 +23,11 @@ const loadPlayground = () => import("./pages/Playground");
 const loadProfilePage = () => import("./pages/ProfilePage");
 const loadShowPage = () => import("./pages/ShowPage");
 const loadStatsPage = () => import("./pages/StatsPage");
+const loadBrowse = () => import("./pages/Browse");
+const loadRecents = () => import("./pages/RecentsPage");
+const loadTrackPage = () => import("./pages/TrackPage");
+const loadHomeSection = () => import("./pages/HomeSectionPage");
+const loadBrowseSection = () => import("./pages/Browse").then((m) => ({ default: m.BrowseSectionPage }));
 
 registerRoutePreloaders({
   settings: loadSettings,
@@ -36,6 +41,10 @@ registerRoutePreloaders({
   profile: loadProfilePage,
   show: loadShowPage,
   stats: loadStatsPage,
+  browse: loadBrowse,
+  recents: loadRecents,
+  track: loadTrackPage,
+  "home-section": loadHomeSection,
 });
 
 const Settings = lazyRoute("settings", loadSettings);
@@ -49,6 +58,11 @@ const Playground = lazyRoute("playground", loadPlayground);
 const ProfilePage = lazyRoute("profile", loadProfilePage);
 const ShowPage = lazyRoute("show", loadShowPage);
 const StatsPage = lazyRoute("stats", loadStatsPage);
+const BrowsePage = lazyRoute("browse", loadBrowse);
+const RecentsPage = lazyRoute("recents", loadRecents);
+const TrackPage = lazyRoute("track", loadTrackPage);
+const HomeSectionPage = lazyRoute("home-section", loadHomeSection);
+const BrowseSectionPage = lazyRoute("browse-section", loadBrowseSection);
 import { getCredentials, validateCredentials } from "./api/credentials";
 import { useAuth } from "./hooks/useAuth";
 import { useOwnKeysNudge } from "./hooks/useOwnKeysNudge";
@@ -65,8 +79,8 @@ import {
   updateNowPlaying,
   requestNotificationPermission,
   showTrackNotification,
-  setDiscordEnabled,
 } from "./api/media";
+import { startDiscordPresence } from "./lib/discordPresence";
 import { useCredentialsStore } from "./store/credentials.store";
 import { useAuthStore } from "./store/auth.store";
 import { useUIStore } from "./store/ui.store";
@@ -76,6 +90,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { usePlayerStore } from "./store/player.store";
 import { useQueueStore } from "./store/queue.store";
+import { useSleepTimer } from "./store/sleepTimer.store";
 import { useSpeedDialStore } from "./store/speedDial.store";
 import { usePrefsStore } from "./store/prefs.store";
 import { toast } from "./store/toast.store";
@@ -91,12 +106,16 @@ import {
 } from "./hooks/usePlayerControls";
 import { prefetchLyrics } from "./lib/prefetch";
 import { lastfmNowPlaying, lastfmScrobble } from "./api/lastfm";
+import { notePaused, notePlaying, shouldScrobble, startScrobble, type Scrobble } from "./lib/scrobble";
 import { isEpisodeId } from "./utils/episode";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useJamSync } from "./hooks/useJamSync";
+import { useNativeConnect } from "./hooks/useNativeConnect";
 import { jamRole } from "./store/jam.store";
+import { jamTrackEnded } from "./lib/jam";
 import { cleanupAsyncListeners } from "./lib/asyncListeners";
-import { isApple } from "./hooks/useProvider";
+import { isApple, useIsApple } from "./hooks/useProvider";
+import { usePinsStore } from "./store/pins.store";
 
 function AppInit() {
   const setFromCredentials = useCredentialsStore((s) => s.setFromCredentials);
@@ -109,6 +128,8 @@ function AppInit() {
 
   // spotify jam: session + the connect state spotify drives it with
   useJamSync(isLoggedIn);
+  // the native engine's Spotify Connect device: transfers, skips, queue from other apps
+  useNativeConnect();
   useOwnKeysNudge(isLoggedIn);
 
   // podcasts play at the chosen speed, music always at 1x. re-applied on every
@@ -148,14 +169,7 @@ function AppInit() {
   // TO DO- on close cache the last song and on next startup play directly from the timestamp isntead of starting from 0
   const retriedUnavailable = useRef<Set<string>>(new Set());
   // last fm scrobble bookeeping for whatever's playing right now
-  const scrobbleRef = useRef<{
-    artist: string;
-    track: string;
-    album: string;
-    startedAt: number;
-    durationMs: number;
-    scrobbled: boolean;
-  } | null>(null);
+  const scrobbleRef = useRef<Scrobble | null>(null);
   const preloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -171,9 +185,9 @@ function AppInit() {
     }
   }, []);
 
-  // push the saved discord presence pref down to the rust media thread on launch because it defalts to enabled (so if sum1 turned it off last time, it respects
+  // discord rich presence mirrors the player store from here on
   useEffect(() => {
-    setDiscordEnabled(usePrefsStore.getState().discordPresence);
+    startDiscordPresence();
   }, []);
 
   /* re assert the saved window material on mount (noddefault) a webview reload (HMR / dev ctrl+s) keeps the
@@ -258,10 +272,7 @@ Home recs so they're cached before the user gets there
 
   const maybeScrobble = useCallback(() => {
     const s = scrobbleRef.current;
-    if (!s || s.scrobbled || s.durationMs < 30_000) return;
-    const elapsed = Math.floor(Date.now() / 1000) - s.startedAt;
-    const threshold = Math.min(s.durationMs / 2, 240_000) / 1000;
-    if (elapsed >= threshold) {
+    if (s && shouldScrobble(s)) {
       lastfmScrobble(s.artist, s.track, s.album, s.startedAt);
       s.scrobbled = true;
     }
@@ -274,6 +285,11 @@ Home recs so they're cached before the user gets there
       onEvent(payload);
       const isRemote = usePlayerStore.getState().isRemotePlayback;
       const msg = payload as { type: string; track_id?: string | null };
+
+      // paused time doesn't count toward a scrobble
+      const sc = scrobbleRef.current;
+      if (sc && msg.type === "paused") notePaused(sc);
+      if (sc && msg.type === "playing") notePlaying(sc);
 
       if (isRemote && msg.type !== "playing") {
         return;
@@ -310,19 +326,11 @@ Home recs so they're cached before the user gets there
             showTrackNotification(currentTrack).catch(() => {});
 
           // last.fm: set nowplaying + scrobblekeeping for this track
-          const artist = currentTrack.artists.map((a) => a.name).join(", ");
-          const album = currentTrack.album?.name ?? "";
+          // podcasts aren't scrobbles
           const isEpisode = isEpisodeId(currentTrack.id);
-          if (!isEpisode) lastfmNowPlaying(artist, currentTrack.name, album);
-            scrobbleRef.current = {
-              artist,
-              track: currentTrack.name,
-              album,
-              startedAt: Math.floor(Date.now() / 1000),
-              durationMs: currentTrack.duration_ms,
-              // podcasts aren't scrobbles
-              scrobbled: isEpisode,
-            };
+          const sc = startScrobble(currentTrack, Date.now(), isEpisode);
+          scrobbleRef.current = sc;
+          if (!isEpisode) lastfmNowPlaying(sc.artist, sc.track, sc.album);
 
             // Proactively preload next track so skips and transitions are instant
             if (preloadTimerRef.current) clearTimeout(preloadTimerRef.current);
@@ -345,7 +353,11 @@ Home recs so they're cached before the user gets there
         }
 
       if (inJam && (msg.type === "unavailable" || msg.type === "time_to_preload_next_track")) {
-        if (msg.type === "unavailable") toast.error("Can't play this song here. The Jam moves on.");
+        if (msg.type === "unavailable") {
+          toast.error("Can't play this song here. The Jam moves on.");
+          // the native engine has no spirc to move on for it
+          jamTrackEnded(msg.track_id);
+        }
         return;
       }
 
@@ -394,8 +406,15 @@ Home recs so they're cached before the user gets there
         maybeScrobble();
         const { currentTrack, setCurrentTrack } = usePlayerStore.getState();
         trackCompleted(currentTrack);
-        if (inJam) return;
+        if (inJam) return jamTrackEnded(msg.track_id);
         const next = useQueueStore.getState().advance(currentTrack);
+        // sleep timer "end of track": line up the next song but stay quiet
+        if (useSleepTimer.getState().consumeEndOfTrack()) {
+          if (next) setCurrentTrack(next);
+          usePlayerStore.getState().setPlaying(false);
+          toast("Sleep timer: playback stopped");
+          return;
+        }
         if (next) {
           setCurrentTrack(next);
           usePlayerStore.getState().setPlaying(true);
@@ -446,6 +465,28 @@ Home recs so they're cached before the user gets there
       listen("library:updated", () => invalidateLibrary()),
     ]);
   }, [invalidateLibrary]);
+
+  /* Apple Music pins sync both ways: pins made here are written through as
+     they happen, and Apple's list is read in when the account's pins load
+     (pins.store), after each library sync, and when the window comes back to
+     the front - so a pin made or dropped in Apple Music shows up here too */
+  const appleSignedIn = useIsApple() && isLoggedIn;
+  useEffect(() => {
+    if (!appleSignedIn) return;
+    const read = () => void usePinsStore.getState().syncApple();
+    let lastFocusRead = Date.now();
+    const onFocus = () => {
+      if (Date.now() - lastFocusRead < 60_000) return;
+      lastFocusRead = Date.now();
+      read();
+    };
+    window.addEventListener("focus", onFocus);
+    const off = cleanupAsyncListeners([listen("library:synced", read)]);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      off();
+    };
+  }, [appleSignedIn]);
 
   // a page the backend answered from its stored copy (home feed, album,
   // artist, show, profile) gets the refetched copy here, under the page's own
@@ -581,6 +622,54 @@ export default function App() {
             element={
               <Suspense fallback={<Loader />}>
                 <Playground />
+              </Suspense>
+            }
+          />
+          <Route
+            path="home/section/:id"
+            element={
+              <Suspense fallback={<Loader />}>
+                <HomeSectionPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="track/:id"
+            element={
+              <Suspense fallback={<Loader />}>
+                <TrackPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="recents"
+            element={
+              <Suspense fallback={<Loader />}>
+                <RecentsPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="browse"
+            element={
+              <Suspense fallback={<Loader />}>
+                <BrowsePage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="browse/:id"
+            element={
+              <Suspense fallback={<Loader />}>
+                <BrowsePage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="browse/section/:id"
+            element={
+              <Suspense fallback={<Loader />}>
+                <BrowseSectionPage />
               </Suspense>
             }
           />

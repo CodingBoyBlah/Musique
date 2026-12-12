@@ -73,51 +73,424 @@
     }
 }
 
-/* player-bar transport buttons: colour-only hover (no growth - these are
-   pressed dozens of times a day), press scale comes from framer's whileTap */
-.pb-btn {
-    color: rgba(255, 255, 255, 0.72);
-    background-color: transparent;
-    transition: color 0.15s ease, background-color 0.15s ease;
+/* ── player bar ──────────────────────────────────────────────────────────
+   After the Music app on macOS: one floating capsule. Transport on the left,
+   the now-playing "LCD" in the centre, views / devices / volume on the right.
+   (components/layout/PlayerBar.tsx + components/layout/player/*) */
+
+.pb-column {
+    position: absolute;
+    bottom: 12px;
+    left: 0;
+    right: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    pointer-events: none;
+    z-index: 40;
 }
-/* shuffle / repeat while off: a mode you set once, so it sits back */
-.pb-btn[aria-pressed="false"] {
-    color: rgba(255, 255, 255, 0.5);
-}
-.pb-play {
-    background-color: transparent;
-    transition: background-color 0.15s ease;
-}
-@media (hover: hover) and (pointer: fine) {
-    .pb-btn:hover:not(:disabled):not([data-on="true"]):not([data-large="true"]) {
-        color: #ffffff;
-    }
-    /* a faint plate behind the glyph shows what the press will hit */
-    .pb-btn:hover:not(:disabled):not([data-large="true"]),
-    .pb-play:hover {
-        background-color: rgba(255, 255, 255, 0.08);
-    }
+/* the immersive view places it in its right-hand column, so it and the
+   lyrics card take their width from the same parent */
+.pb-column[data-immersive] {
+    position: relative;
+    bottom: auto;
+    width: 100%;
 }
 
-/* the "on" mark under shuffle / repeat. grows in from a visible 0.4, never
-   from nothing */
-.pb-on-dot {
+/* The capsule. A heavy material: it floats over scrolling content, so it has
+   to stay readable whatever passes under it. A bright top edge is light
+   catching the glass; two shadows (a tight contact one, a wide soft one) lift
+   it off the page. The old dock's width (740px): transport and the
+   right-hand controls take what they need and the LCD has the space
+   between. */
+.pb-bar {
+    pointer-events: auto;
+    width: min(740px, calc(100% - 32px));
+    height: 60px;
+    flex-shrink: 0;
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr) max-content;
+    align-items: center;
+    column-gap: 18px;
+    padding: 0 12px;
+    border-radius: 30px;
+    background: var(--color-dock-bg, rgba(20, 20, 24, 0.88));
+    -webkit-backdrop-filter: blur(32px) saturate(170%);
+    backdrop-filter: blur(32px) saturate(170%);
+    border: 1px solid var(--color-dock-border, rgba(255, 255, 255, 0.09));
+    box-shadow:
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.1),
+        0 2px 6px rgba(0, 0, 0, 0.22),
+        0 14px 36px rgba(0, 0, 0, 0.42);
+}
+/* Dock: the same bar run edge to edge along the foot of the page card, the
+   card's own bottom corners rounding it off. Settings -> Appearance. */
+.pb-column[data-style="dock"] {
+    bottom: 0;
+}
+.pb-bar[data-style="dock"] {
+    width: 100%;
+    height: 64px;
+    padding: 0 16px;
+    border-radius: 0 0 11px 11px;
+    border: 0;
+    border-top: 1px solid var(--color-dock-border, rgba(255, 255, 255, 0.09));
+    box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.18);
+}
+/* A wide dock (PlayerBar's fit, >= 1100px): the LCD sits in the true centre
+   and stops growing at 620px, as the Music app's does, so it doesn't turn
+   into a long line with the title stranded at one end and the ⋯ at the
+   other. The side columns share what's left equally, never less than their
+   controls need. Narrower, it falls back to the island's grid, where the LCD
+   takes all the room between. */
+.pb-bar[data-style="dock"][data-centred] {
+    grid-template-columns: minmax(max-content, 1fr) minmax(0, 620px) minmax(max-content, 1fr);
+    column-gap: 24px;
+}
+/* Over the immersive backdrop: the lyrics card's exact shade and no
+   backdrop-filter. Behind it the artwork drifts, so a blur there could never
+   be cached and would re-run under the bar every frame. */
+.pb-bar[data-immersive] {
+    width: 100%;
+    background: linear-gradient(180deg, rgba(10, 8, 14, 0.3) 0%, rgba(10, 8, 14, 0.42) 100%);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    border-color: rgba(255, 255, 255, 0.11);
+    box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.09), 0 20px 50px rgba(0, 0, 0, 0.3);
+}
+
+.pb-transport {
+    display: flex;
+    align-items: center;
+    gap: 0;
+    justify-self: start;
+}
+/* two groups: the views (lyrics, queue) and the output (devices, volume,
+   full screen). Tight inside a group, a clear step between them, so the
+   right edge reads as two clusters rather than one evenly spaced row */
+.pb-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    justify-self: end;
+}
+.pb-group {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+}
+.pb-volume {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+.pb-volume .vol {
+    width: 88px;
+    margin-right: 4px;
+}
+
+/* The folded volume: a small panel over the button, opened by hover. The
+   outer box reaches down to the button with transparent padding, so the
+   pointer never crosses a gap on its way up to the slider. */
+.vol-pop {
+    position: absolute;
+    bottom: 100%;
+    left: 50%;
+    padding-bottom: 22px;
+    transform-origin: bottom center;
+    z-index: 60;
+}
+.vol-pop-panel {
+    width: 40px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 9px;
+    padding: 10px 0 12px;
+    border-radius: 20px;
+    background: var(--color-popover);
+    -webkit-backdrop-filter: blur(24px) saturate(1.4);
+    backdrop-filter: blur(24px) saturate(1.4);
+    border: 1px solid var(--color-glass-border, rgba(255, 255, 255, 0.12));
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+.vol-pop-value {
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1;
+    color: rgba(255, 255, 255, 0.72);
+    white-space: nowrap;
+}
+/* the inline range stood on end: same 3px rail, same fill, same thumb */
+.vol-v {
+    position: relative;
+    width: 20px;
+    border-radius: 10px;
+    cursor: pointer;
+    touch-action: none;
+}
+.vol-v-rail {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 3px;
+    margin-left: -1.5px;
+    border-radius: 2px;
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.16);
+}
+.vol-v-fill {
+    position: absolute;
+    inset: 0;
+    background: rgba(255, 255, 255, 0.7);
+    transform-origin: bottom;
+    transition: transform 0.15s var(--ease-out);
+}
+.vol-v-thumb {
     position: absolute;
     left: 50%;
     bottom: 0;
-    width: 4px;
-    height: 4px;
-    margin-left: -2px;
+    width: 12px;
+    height: 12px;
     border-radius: 50%;
-    background: var(--color-accent);
-    opacity: 0;
-    transform: scale(0.4);
-    transition: opacity 0.16s var(--ease-out), transform 0.16s var(--ease-out);
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+    transition: transform 0.15s var(--ease-out);
     pointer-events: none;
 }
-.pb-on-dot[data-on="true"] {
+/* 1:1 under the pointer while dragging; the glide is for wheel and keys */
+.vol-v[data-dragging] .vol-v-fill,
+.vol-v[data-dragging] .vol-v-thumb {
+    transition: none;
+}
+@media (prefers-reduced-motion: reduce) {
+    .vol-v-fill,
+    .vol-v-thumb { transition: none; }
+}
+
+/* "Listening on …": a small pill that rises out of the bar */
+.pb-remote {
+    pointer-events: auto;
+    height: 28px;
+    margin-bottom: 8px;
+    padding: 0 13px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1;
+    color: var(--color-text-hi);
+    background: rgba(22, 22, 26, 0.9);
+    -webkit-backdrop-filter: blur(20px);
+    backdrop-filter: blur(20px);
+    border: 1px solid var(--color-glass-border);
+    border-radius: 99px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    cursor: pointer;
+    user-select: none;
+}
+
+/* Buttons sit on .btn-icon (press squash on pointer-down, gated hover plate,
+   focus ring). Only the player's colours live here. Back / play / forward are
+   the brightest things on the bar; modes that are off sit back. */
+.pb-btn {
+    color: rgba(255, 255, 255, 0.88);
+}
+.pb-btn.pb-skip,
+.pb-btn[data-primary] {
+    color: rgba(255, 255, 255, 0.96);
+}
+.pb-btn[aria-pressed="false"] {
+    color: rgba(255, 255, 255, 0.45);
+}
+/* a mode that is set: a tinted plate, as the Music app marks shuffle */
+.pb-btn[data-on="true"] {
+    color: var(--color-accent-hover);
+    background-color: var(--color-accent-dim);
+}
+/* everything to the right of the transport is secondary: a step dimmer at
+   rest, full brightness under the pointer (.btn-icon hover) or when on */
+.pb-right .pb-btn:not([data-on="true"]),
+.np-more {
+    color: rgba(255, 255, 255, 0.66);
+}
+@media (hover: hover) and (pointer: fine) {
+    .pb-btn.btn-icon[data-on="true"]:hover:not(:disabled) {
+        background-color: color-mix(in srgb, var(--color-accent) 26%, transparent);
+    }
+}
+
+/* ── the LCD. No box: the block is set apart by the space around it, as on
+   Tahoe. Sleeve, text and ⋯ in a row; the progress line underneath all of
+   it, from the sleeve's left edge to the block's right. */
+.np-block {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 5px;
+    min-width: 0;
+}
+.np-row {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+}
+.np-art {
+    position: relative;
+    width: 36px;
+    height: 36px;
+    flex-shrink: 0;
+    border-radius: 5px;
+    overflow: hidden;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+}
+.np-art-hover {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    background: rgba(0, 0, 0, 0.45);
+    transition: opacity 0.12s ease;
+}
+.np-text {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+}
+.pb-line {
+    margin: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+.pb-line[data-running] {
+    text-overflow: clip;
+}
+.pb-line a {
+    color: inherit;
+}
+/* Tahoe's sizes: a 15px semibold title over a 14px regular subtitle, nearly
+   the same size, so the hierarchy is carried by weight and brightness. Both
+   tracked a hair tight, as text this size is on the Mac. */
+.np-title {
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 19px;
+    letter-spacing: -0.012em;
+    color: var(--color-text-hi);
+}
+.np-sub {
+    font-size: 14px;
+    font-weight: 400;
+    line-height: 17px;
+    letter-spacing: -0.008em;
+    color: rgba(255, 255, 255, 0.6);
+    transition: opacity 0.15s ease;
+}
+/* elapsed / remaining take the subtitle's row while the line is in hand */
+.np-times {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 17px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+    color: rgba(255, 255, 255, 0.7);
+    opacity: 0;
+    transition: opacity 0.15s ease;
+    pointer-events: none;
+}
+.np-block[data-scrubbing] .np-sub {
+    opacity: 0;
+}
+.np-block[data-scrubbing] .np-times {
     opacity: 1;
-    transform: scale(1);
+}
+/* new track: the lines fade up in place, on the sleeve's beat */
+.np-swap {
+    min-width: 0;
+    animation: np-swap 0.2s var(--ease-out) both;
+}
+@keyframes np-swap {
+    from { opacity: 0; }
+}
+
+/* the progress line: 2.5px at rest, 5px under the pointer, in a 10px target
+   (it overlaps the gap above it, so the block stays compact) */
+.scrub {
+    position: relative;
+    height: 10px;
+    margin: -2px 0 -3px;
+    display: flex;
+    align-items: center;
+    touch-action: none;
+}
+.scrub-track {
+    position: relative;
+    width: 100%;
+    height: 5px;
+    border-radius: 99px;
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.14);
+    transform: scaleY(0.5);
+    transition: transform 0.2s var(--ease-out), background-color 0.2s ease;
+}
+.scrub[data-active] .scrub-track {
+    transform: none;
+    background: rgba(255, 255, 255, 0.22);
+}
+.scrub[data-dragging] .scrub-track {
+    transition: none;
+}
+.scrub-fill {
+    position: absolute;
+    inset: 0;
+    transform-origin: left;
+    background: rgba(255, 255, 255, 0.8);
+    transition: transform 0.12s linear, background-color 0.2s ease;
+}
+.scrub[data-active] .scrub-fill {
+    background: #fff;
+}
+/* the time under the pointer. a readout that follows it: no animation */
+.scrub-peek {
+    position: absolute;
+    bottom: calc(100% + 2px);
+    height: 15px;
+    padding: 0 5px;
+    display: flex;
+    align-items: center;
+    transform: translateX(-50%);
+    border-radius: 4px;
+    background: var(--color-popover-solid);
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12);
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1;
+    color: #fff;
+    white-space: nowrap;
+    pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .scrub-track {
+        transition: background-color 0.2s ease;
+    }
 }
 
 /* dock titles: scroll a name too long to fit, on hover (PlayerBar Marquee).
@@ -135,7 +508,6 @@
     86%, 100% { transform: translateX(var(--shift, 0)); }
 }
 @media (prefers-reduced-motion: reduce) {
-    .pb-on-dot { transform: none; }
     .pb-marquee-run { animation: none; }
 }
 
@@ -396,6 +768,38 @@
     margin-right: 2px;
 }
 
+/* recent searches: header row above the list */
+.ts-recent-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px 4px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: rgba(255, 255, 255, 0.45);
+    user-select: none;
+}
+.ts-recent-clear {
+    border: none;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.6);
+    font: inherit;
+    letter-spacing: 0;
+    text-transform: none;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: color 0.12s ease, background-color 0.12s ease;
+}
+.ts-recent-clear:hover {
+    color: #fff;
+    background: rgba(255, 255, 255, 0.08);
+}
+
 /* windows caption buttons (min / max / close) */
 .cap-btn {
     background: transparent;
@@ -434,7 +838,11 @@
 
 /* sidebar nav + pin rows. the active one carries the accent pill instead */
 .sb-item {
-    transition: background-color 0.14s ease, color 0.14s ease;
+    transition: background-color 0.14s ease, color 0.14s ease, transform 0.12s var(--ease-out);
+}
+/* press feedback on the rail's rows, on pointer-down */
+.sb-item:active {
+    transform: scale(0.98);
 }
 @media (hover: hover) and (pointer: fine) {
     .sb-item:hover:not([data-active="true"]) {
@@ -511,4 +919,229 @@
 }
 .card-slot[data-sliding] > .card-cap {
     opacity: 1;
+}
+
+/* the sidebar folding: the card's LEFT edge travels instead (Layout, "The
+   sidebar folds and unfolds"). The mover clips the card from the left; its
+   right side runs past the card, which keeps its own right corner. */
+.card-slot[data-sliding-left] > .card-mover {
+    overflow: hidden;
+    border-radius: 12px;
+}
+.card-cap-left {
+    position: absolute;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: 13px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-right: 0;
+    border-radius: 12px 0 0 12px;
+    pointer-events: none;
+    opacity: 0;
+}
+.card-slot[data-sliding-left] > .card-cap-left {
+    opacity: 1;
+}
+
+/* the frozen copy of the rail during a fold (lib/railMorph): its icons are
+   hidden, the live rail's icons travel in their place */
+.rail-ghost [data-rail-key] {
+    visibility: hidden;
+}
+
+/* Browse: Spotify's category tiles, the colour with the artwork tilted into
+   the corner. Hover only lifts the art: the tile itself stays put in a grid
+   of dozens. */
+.browse-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(clamp(150px, 16vw, 210px), 1fr));
+    gap: clamp(10px, 1.4vw, 16px);
+}
+.browse-tile {
+    position: relative;
+    display: block;
+    aspect-ratio: 16 / 10;
+    border-radius: 12px;
+    overflow: hidden;
+    color: #fff;
+    text-decoration: none;
+    isolation: isolate;
+}
+.browse-tile::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(160deg, rgba(0, 0, 0, 0.18), transparent 55%);
+    pointer-events: none;
+}
+.browse-tile-title {
+    position: relative;
+    z-index: 1;
+    display: block;
+    max-width: 78%;
+    padding: 14px 14px 0;
+    font-size: clamp(15px, 1.5vw, 20px);
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    line-height: 1.12;
+    overflow-wrap: anywhere;
+}
+.browse-tile-art {
+    position: absolute;
+    right: -6%;
+    bottom: -4%;
+    width: 46%;
+    aspect-ratio: 1;
+    object-fit: cover;
+    border-radius: 6px;
+    transform: rotate(25deg) translate(18%, -2%);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+    transition: transform 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.browse-tile:hover .browse-tile-art {
+    transform: rotate(25deg) translate(12%, -6%) scale(1.04);
+}
+@media (prefers-reduced-motion: reduce) {
+    .browse-tile-art { transition: none; }
+}
+
+/* Recents rows */
+.recent-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    padding: 6px 10px;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 0.12s ease;
+}
+.recent-row:hover {
+    background: var(--color-surface-hover, rgba(255, 255, 255, 0.06));
+}
+.recent-art {
+    position: relative;
+    width: 48px;
+    height: 48px;
+    flex-shrink: 0;
+    border-radius: 6px;
+    overflow: hidden;
+}
+.recent-art--round {
+    border-radius: 50%;
+}
+.recent-art-play {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    transition: opacity 0.12s ease;
+}
+.recent-row:hover .recent-art-play,
+.recent-row:focus-visible .recent-art-play {
+    opacity: 1;
+}
+.recent-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+}
+.recent-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--color-text-hi);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.recent-sub {
+    font-size: 12.5px;
+    color: var(--color-text-dim);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.recent-count {
+    flex-shrink: 0;
+    font-size: 12px;
+    color: var(--color-text-dim);
+}
+
+/* playlist drag to reorder: a grip in the gutter, a line where it lands */
+.pl-drag-row {
+    position: relative;
+}
+.pl-grip {
+    position: absolute;
+    left: -20px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 18px;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: rgba(255, 255, 255, 0.4);
+    cursor: grab;
+    opacity: 0;
+    transition: opacity 0.12s ease;
+    z-index: 2;
+    touch-action: none;
+}
+.pl-drag-row:hover .pl-grip,
+.pl-drag-row[data-dragging] .pl-grip {
+    opacity: 1;
+}
+.pl-drag-row[data-dragging] {
+    opacity: 0.45;
+}
+.pl-drag-row[data-drop-before]::before,
+.pl-drag-row[data-drop-after]::after {
+    content: "";
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    height: 2px;
+    border-radius: 2px;
+    background: var(--color-accent);
+    z-index: 3;
+    pointer-events: none;
+}
+.pl-drag-row[data-drop-before]::before {
+    top: -1px;
+}
+.pl-drag-row[data-drop-after]::after {
+    bottom: -1px;
+}
+
+/* Home filter chips */
+.home-chip {
+    height: 32px;
+    padding: 0 14px;
+    border-radius: 99px;
+    border: none;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--color-text-hi, #fff);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+}
+.home-chip:hover {
+    background: rgba(255, 255, 255, 0.14);
+}
+.home-chip[data-on] {
+    background: #fff;
+    color: #111;
 }

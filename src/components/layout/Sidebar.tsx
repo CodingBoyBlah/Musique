@@ -6,9 +6,11 @@ import {
   Home, ListMusic,
   Music, Disc3, User, Mic, Stats,
   Pin, PinOff,
-  ChevronDown, Folder,
+  ChevronDown, Folder, Pencil, Plus, Trash2, Clock,
   type LucideIcon,
 } from "@/lib/icons";
+import { folderUi, parentFolderOf } from "../ui/FolderDialogs";
+import { openCreatePlaylist } from "../ui/CreatePlaylistDialog";
 import { usePinsStore, type PinnedItem } from "../../store/pins.store";
 import { useMyPlaylists } from "../../hooks/useLibrary";
 import { usePlaylistFolders } from "../../hooks/usePlaylistFolders";
@@ -16,7 +18,8 @@ import { flattenRows, type SidebarRow } from "../../lib/rootlist";
 import type { RootItem } from "../../api/internal";
 import { useUIStore } from "../../store/ui.store";
 import { useContextMenu } from "../ui/ContextMenu";
-import { gpuLayer, zTransform, EASE_OUT, SPRING, PRESS_TRANSITION } from "../../lib/motion";
+import { EASE_OUT, SPRING } from "../../lib/motion";
+import { playRailMorph, snapshotRail, type RailSnapshot } from "../../lib/railMorph";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   cancelHoverPrefetch,
@@ -53,9 +56,9 @@ const NavItem = memo(function NavItem({
   icon: LucideIcon; label: string; active: boolean; onClick: () => void; onPrefetch?: () => void; collapsed?: boolean;
 }) {
   const btn = (
-    <motion.button
-      // hover fill is CSS (.sb-item, hover-capable pointers only); framer's
-      // whileHover also fired on touch taps and stuck there
+    <button
+      // hover fill and the press are CSS (.sb-item): a plain button, not a
+      // framer one, so a fold re-rendering every row costs no animation work
       className="nav-item sb-item focus-ring"
       data-active={active || undefined}
       aria-current={active ? "page" : undefined}
@@ -65,11 +68,7 @@ const NavItem = memo(function NavItem({
       onPointerLeave={onPrefetch ? cancelHoverPrefetch : undefined}
       onPointerDown={onPrefetch ? () => { cancelHoverPrefetch(); onPrefetch(); } : undefined}
       onFocus={onPrefetch}
-      whileTap={{ scale: 0.98 }}
-      transition={PRESS_TRANSITION}
-      transformTemplate={zTransform}
       style={{
-        ...gpuLayer,
         position:      "relative",
         display:       "flex",
         alignItems:    "center",
@@ -93,6 +92,7 @@ const NavItem = memo(function NavItem({
     >
       {active && !collapsed && (
         <motion.div
+          data-rail-fade
           layoutId="activeNavPill"
           transition={SPRING}
           style={{
@@ -105,7 +105,7 @@ const NavItem = memo(function NavItem({
           }}
         />
       )}
-      <span className="nav-icon" data-active={active || undefined} style={{
+      <span className="nav-icon" data-rail-key={`nav:${label}`} data-active={active || undefined} style={{
         position: "relative",
         zIndex: 1,
         /* a 26px slot, the same as a playlist cover: icons are centred on the
@@ -116,9 +116,9 @@ const NavItem = memo(function NavItem({
         <Icon size={collapsed ? 19 : 18} strokeWidth={1.7} active={active} />
       </span>
       {!collapsed && (
-        <span style={{ position: "relative", zIndex: 1, flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: active ? "#ffffff" : "inherit" }}>{label}</span>
+        <span data-rail-fade style={{ position: "relative", zIndex: 1, flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: active ? "#ffffff" : "inherit" }}>{label}</span>
       )}
-    </motion.button>
+    </button>
   );
 
   if (collapsed) {
@@ -197,6 +197,7 @@ function RailIndicator({ top, height, visible }: { top: MotionValue<number>; hei
   return (
     <motion.div
       aria-hidden
+      data-rail-fade
       initial={false}
       animate={{ opacity: visible ? 1 : 0 }}
       transition={{ duration: 0.15, ease: EASE_OUT }}
@@ -239,6 +240,7 @@ function Section({
         {!first && (
           <div
             aria-hidden
+            data-rail-fade
             style={{ width: 20, height: 1, borderRadius: 1, background: "rgba(255, 255, 255, 0.12)", margin: "8px auto" }}
           />
         )}
@@ -257,6 +259,7 @@ function Section({
       <button
         onClick={onToggle}
         aria-expanded={expanded}
+        data-rail-fade
         className="sb-section-head focus-ring"
         style={{
           display: "flex", alignItems: "center", justifyContent: "space-between",
@@ -422,7 +425,37 @@ export default function Sidebar() {
     return () => mql.removeEventListener("change", handler);
   }, []);
 
-  const isCollapsed = sidebarCollapsed || isNarrow;
+  const folded = sidebarCollapsed || isNarrow;
+  /* What the rail shows, and the morph between the two (railMorph below).
+     The swap happens in two layout passes before the frame is painted: the
+     first sees the old rail still on screen and takes a frozen copy of it
+     plus where every icon sits, the second renders the new rail and plays
+     the morph from there. Only the user's toggle morphs; crossing the narrow
+     window width just swaps. */
+  const reduceMotion = useReducedMotion();
+  const [isCollapsed, setShownCollapsed] = useState(folded);
+  const navRef = useRef<HTMLElement>(null);
+  const morphRef = useRef<RailSnapshot | null>(null);
+  const toggleRef = useRef(sidebarCollapsed);
+  useLayoutEffect(() => {
+    const toggled = toggleRef.current !== sidebarCollapsed;
+    toggleRef.current = sidebarCollapsed;
+    if (folded === isCollapsed) return;
+    const T0 = performance.now();
+    morphRef.current = toggled && !reduceMotion && navRef.current ? snapshotRail(navRef.current) : null;
+    (window as any).__rm = { snap: performance.now() - T0, t: performance.now() };
+    setShownCollapsed(folded);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [folded]);
+  useLayoutEffect(() => {
+    const snap = morphRef.current;
+    morphRef.current = null;
+    const T1 = performance.now();
+    const gap = T1 - ((window as any).__rm?.t ?? T1);
+    if (snap && navRef.current) playRailMorph(snap, navRef.current, !isCollapsed);
+    Object.assign((window as any).__rm ?? {}, { rerenderGap: gap, play: performance.now() - T1 });
+  }, [isCollapsed]);
+
   /* mac keeps its native decorations, so the traffic lights land in this
      column at fixed OS coordinates: 12px dots on a 20px pitch, first centre
      at x=20, last edge at x=66. the collapsed rail widens to 72 so all three
@@ -443,14 +476,12 @@ export default function Sidebar() {
   const [pinsOpen,    setPinsOpen]    = useState(true);
 
   return (
-    /* The width tween stays: the rail's labels clip rather than reflow as it
-       narrows, and a 220ms ease-out is short enough that the per-frame layout
-       it costs never lands on anything the user is reading. Replacing it with
-       a transform would mean the page card no longer tracks the rail edge. */
-    <motion.nav
+    /* No width tween: the rail's width decides the card's, so animating it
+       re-laid out the whole page every frame. Layout slides the card's edge
+       over it instead ("The sidebar folds and unfolds"). */
+    <nav
+      ref={navRef}
       aria-label="Sidebar"
-      animate={{ width: railWidth }}
-      transition={{ duration: 0.22, ease: EASE_OUT }}
       style={{
         width:         railWidth,
         flexShrink:    0,
@@ -508,6 +539,7 @@ export default function Sidebar() {
         <Section label="Discover" first expanded={spotifyOpen} onToggle={() => setSpotifyOpen(v => !v)} collapsed={isCollapsed}>
           <NavItem icon={Home} label="Home"      active={path === "/"}                                          onClick={() => navigate("/")} collapsed={isCollapsed} />
           <NavItem icon={ListMusic} label="Playlists" active={path === "/playlists" || onPlaylistWithoutRow}           onClick={() => navigate("/playlists")} onPrefetch={() => prefetchPlaylistsIndex(qc)} collapsed={isCollapsed} />
+          {!isAppleAccount && <NavItem icon={Clock} label="Recents" active={path === "/recents"} onClick={() => navigate("/recents")} collapsed={isCollapsed} />}
           {showStats && <NavItem icon={Stats} label="Stats" active={path === "/stats"} onClick={() => navigate("/stats")} onPrefetch={() => prefetchStats(qc)} collapsed={isCollapsed} />}
         </Section>
 
@@ -516,13 +548,14 @@ export default function Sidebar() {
           <NavItem icon={Disc3} label="Albums"  active={onLibrary && tab === "albums"}  onClick={() => navigate("/library?tab=albums")} onPrefetch={() => prefetchLibrary(qc, "albums")} collapsed={isCollapsed} />
           <NavItem icon={User} label="Artists" active={onLibrary && tab === "artists"} onClick={() => navigate("/library?tab=artists")} onPrefetch={() => prefetchLibrary(qc, "artists")} collapsed={isCollapsed} />
           {!isAppleAccount && <NavItem icon={Mic} label="Podcasts" active={(onLibrary && tab === "podcasts") || path.startsWith("/show/")} onClick={() => navigate("/library?tab=podcasts")} onPrefetch={() => prefetchLibrary(qc, "podcasts")} collapsed={isCollapsed} />}
+          <NavItem icon={Plus} label="New playlist" active={false} onClick={() => openCreatePlaylist()} collapsed={isCollapsed} />
         </Section>
 
         <Section label={showAllPlaylists ? "Your playlists" : "Pins"} expanded={pinsOpen} onToggle={() => setPinsOpen(v => !v)} collapsed={isCollapsed}>
           {entries.length === 0 ? (
             // nothing to say while the library is still loading
             !isCollapsed && !(showAllPlaylists && playlistsLoading) ? (
-              <div style={{ padding: "0 2px" }}>
+              <div data-rail-fade style={{ padding: "0 2px" }}>
                 <div
                   className="t-caption"
                   style={{
@@ -566,6 +599,12 @@ export default function Sidebar() {
                     className="sb-item focus-ring"
                     onClick={() => toggleFolder(row.id)}
                     onDoubleClick={() => navigate(`/playlists?folder=${encodeURIComponent(row.id)}`)}
+                    onContextMenu={openMenu(() => [
+                      { label: "Rename folder", icon: <Pencil size={14} />, onSelect: () => folderUi.rename(row.id, row.name) },
+                      { label: "New playlist here", icon: <Plus size={14} />, onSelect: () => openCreatePlaylist({ folderId: row.id }) },
+                      { label: "New folder", icon: <Folder size={14} />, onSelect: () => folderUi.create() },
+                      { label: "Delete folder", icon: <Trash2 size={14} />, danger: true, onSelect: () => folderUi.remove(row.id, row.name) },
+                    ])}
                     aria-expanded={row.open}
                     title={`${row.name} · ${row.count} playlists (double-click to open)`}
                     style={{
@@ -591,24 +630,24 @@ export default function Sidebar() {
               const coverSize = isCollapsed ? RAIL_COVER : 26;
               const coverRadius = isCollapsed ? RAIL_RADIUS - (RAIL_ITEM - RAIL_COVER) / 2 : 5;
               const btn = (
-                <motion.button
+                <button
                   key={p.id}
                   onClick={() => navigate(`/${p.type}/${p.id}`)}
                   // pinning means nothing while the sidebar lists every playlist,
                   // so those rows have no menu; a pin row can be unpinned
-                  onContextMenu={showAllPlaylists ? undefined : openMenu(() => [
-                    { label: "Unpin", icon: <PinOff size={14} />, onSelect: () => removePin(p.id) },
+                  onContextMenu={openMenu(() => [
+                    // pinning means nothing while the sidebar lists every playlist
+                    ...(showAllPlaylists ? [] : [{ label: "Unpin", icon: <PinOff size={14} />, onSelect: () => removePin(p.id) }]),
+                    ...(useTree && p.type === "playlist"
+                      ? [{ label: "Move to folder…", icon: <Folder size={14} />, onSelect: () => folderUi.move(`spotify:playlist:${p.id}`, p.name, parentFolderOf(rootTree ?? undefined, p.id) ?? null) }]
+                      : []),
                   ])}
                   title={isCollapsed ? undefined : p.name}
                   aria-label={isCollapsed ? p.name : undefined}
                   aria-current={active ? "page" : undefined}
                   className="sb-item focus-ring"
                   data-active={active || undefined}
-                  whileTap={{ scale: 0.98 }}
-                  transition={PRESS_TRANSITION}
-                  transformTemplate={zTransform}
                   style={{
-                    ...gpuLayer,
                     position:      "relative",
                     display:       "flex",
                     alignItems:    "center",
@@ -643,6 +682,7 @@ export default function Sidebar() {
                   {indent > 0 && <span aria-hidden className="sb-guide" />}
                   {active && !isCollapsed && (
                     <motion.div
+                      data-rail-fade
                       layoutId="activeNavPill"
                       transition={SPRING}
                       style={{
@@ -655,7 +695,7 @@ export default function Sidebar() {
                       }}
                     />
                   )}
-                  <span style={{ position: "relative", zIndex: 1, display: "flex", flexShrink: 0 }}>
+                  <span data-rail-key={`pin:${p.id}`} style={{ position: "relative", zIndex: 1, display: "flex", flexShrink: 0 }}>
                     {p.image_url ? (
                       <img src={coverUrl(p.image_url, coverSize) ?? p.image_url} alt="" style={{ width: coverSize, height: coverSize, borderRadius: coverRadius, objectFit: "cover", boxShadow: isCollapsed ? "0 2px 6px rgba(0, 0, 0, 0.35)" : undefined }} />
                     ) : (
@@ -665,11 +705,11 @@ export default function Sidebar() {
                     )}
                   </span>
                   {!isCollapsed && (
-                    <span style={{ position: "relative", zIndex: 1, flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 13, fontWeight: active ? 600 : 500 }}>
+                    <span data-rail-fade style={{ position: "relative", zIndex: 1, flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 13, fontWeight: active ? 600 : 500 }}>
                       {p.name}
                     </span>
                   )}
-                </motion.button>
+                </button>
               );
 
               if (isCollapsed) {
@@ -683,6 +723,6 @@ export default function Sidebar() {
       <OverlayScrollbar target={railRef} edge={-GUTTER} />
       </div>
       {menuEl}
-    </motion.nav>
+    </nav>
   );
 }
