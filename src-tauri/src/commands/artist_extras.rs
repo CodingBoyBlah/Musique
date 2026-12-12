@@ -220,6 +220,35 @@ pub struct ArtistOverview {
     pub featuring:         Vec<crate::commands::home_feed::HomeItem>,
     pub concerts:          Vec<Concert>,
     pub merch:             Vec<MerchItem>,
+    /// "Artist pick": what the artist pinned to the top of their page
+    #[serde(default)]
+    pub pick:              Option<ArtistPick>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ArtistPick {
+    pub item:           crate::commands::home_feed::HomeItem,
+    /// the artist's note on it ("Posted by ...")
+    pub comment:        Option<String>,
+    pub subtitle:       Option<String>,
+    pub image_url:      Option<String>,
+    pub background_url: Option<String>,
+}
+
+fn pick_from(p: &serde_json::Value) -> Option<ArtistPick> {
+    use crate::internal::pathfinder::{get, get_str};
+    let data = get(p, &["itemV2", "data"]).or_else(|| get(p, &["item"]))?;
+    let mut item = crate::commands::home_feed::item_from(data)?;
+    if item.image_url.is_none() {
+        item.image_url = get(p, &["thumbnailImage", "data"]).and_then(first_source);
+    }
+    Some(ArtistPick {
+        image_url: get(p, &["thumbnailImage", "data"]).and_then(first_source).or_else(|| item.image_url.clone()),
+        item,
+        comment: get_str(p, &["comment"]).map(str::trim).filter(|c| !c.is_empty()).map(str::to_string),
+        subtitle: get_str(p, &["subtitle"]).map(str::to_string),
+        background_url: get(p, &["backgroundImageV2", "data"]).and_then(first_source),
+    })
 }
 
 fn arr<'a>(v: &'a serde_json::Value, path: &[&str]) -> Vec<&'a serde_json::Value> {
@@ -297,6 +326,7 @@ pub(crate) fn overview_from(data: &serde_json::Value) -> ArtistOverview {
                 })
             })
             .collect(),
+        pick: get(&a, &["profile", "pinnedItem"]).and_then(pick_from),
         merch: arr(&a, &["goods", "merch", "items"])
             .into_iter()
             .filter_map(|m| {
@@ -321,7 +351,7 @@ pub async fn get_artist_overview(app: AppHandle, id: String) -> Result<ArtistOve
     }
     let pool = app.state::<crate::state::AppState>().db.clone();
     let uri = format!("spotify:artist:{id}");
-    cache::cached_json(&pool, &uri, "artist-overview-v2", 6 * cache::HOUR, || async {
+    cache::cached_json(&pool, &uri, "artist-overview-v3", 6 * cache::HOUR, || async {
         let data = crate::internal::pathfinder::query(
             &app,
             "queryArtistOverview",

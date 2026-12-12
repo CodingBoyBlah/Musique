@@ -25,6 +25,8 @@ export function useTrackTools(tracks: TrackItem[], defaultOrderLabel: string): {
   across re-sorts (lets the list FLIP-animate instead of snapping) */
   keys: string[];
   toolbar: ReactNode;
+  // true when nothing is sorted or filtered: the source order, whole
+  natural: boolean;
 } {
   const [query, setQuery] = useState("");
   const [order, setOrder] = useState<OrderKey>("default");
@@ -139,5 +141,7 @@ export function useTrackTools(tracks: TrackItem[], defaultOrderLabel: string): {
     </div>
   ), [query, order, dir, orderOptions]);
 
-  return { view, keys, toolbar };
+  // the list as the source has it: no sort, no filter (what a drag can reorder)
+  const natural = order === "default" && dir === "asc" && !query.trim();
+  return { view, keys, toolbar, natural };
 }

@@ -1,7 +1,7 @@
 import { memo, useCallback, useRef, useState } from "react";
 import { coverUrl } from "../../lib/coverUrl";
 import { motion, AnimatePresence } from "framer-motion";
-import { Play, Plus, Heart, Music, Disc3, User, Link2, Globe, ListPlus, Trash2, Check, Info, Radio } from "@/lib/icons";
+import { Play, Plus, Heart, Music, Disc3, User, Link2, Globe, ListPlus, Trash2, Check, Info, Radio, ListMusic, Eye, EyeOff } from "@/lib/icons";
 import { useCreditsStore } from "../../store/credits.store";
 import { playTrackRadio } from "../../utils/radio";
 import { Link, useNavigate } from "react-router-dom";
@@ -40,6 +40,10 @@ interface Props {
   onToggleLike?: (track: TrackItem) => void;
   // when set, the context menu shows "Remove from this playlist"
   onRemoveFromPlaylist?: (track: TrackItem) => void;
+  // hidden in this playlist ("Hide song"): dimmed, skipped when it plays
+  hidden?:       boolean;
+  // when set, the context menu offers Hide song / Unhide
+  onToggleHidden?: (track: TrackItem) => void;
   // right-side slot before the actions (Blend: faces of who it was picked for).
   // pass a stable element (memoised per track) so the row memo holds
   trailing?: React.ReactNode;
@@ -83,7 +87,7 @@ function ActionBtn({
 
 function TrackRowImpl({
   track, index, showAlbum = false, showCover = true, striped = true, liked, onPlay, onQueue, onToggleLike,
-  onRemoveFromPlaylist, trailing,
+  onRemoveFromPlaylist, trailing, hidden, onToggleHidden,
 }: Props) {
   const [hover, setHover] = useState(false);
   const cover = showCover ? track.album?.image_url : null;
@@ -131,12 +135,25 @@ function TrackRowImpl({
       icon: isQueued ? <Check size={14} style={{ color: "var(--color-accent)" }} /> : <Plus size={14} />,
       onSelect: () => handleEnqueue(),
     });
+    if (onQueue) entries.push({
+      label: "Play next",
+      icon: <ListMusic size={14} />,
+      onSelect: () => {
+        useQueueStore.getState().playNext(track);
+        toast(`"${track.name}" plays next`);
+      },
+    });
     if (onToggleLike) entries.push({
       label: liked ? "Remove from Liked Songs" : "Save to Liked Songs",
       icon: <Heart size={14} active={Boolean(liked)} />,
       onSelect: () => onToggleLike(track),
     });
     entries.push({ label: "Add to playlist…", icon: <ListPlus size={14} />, onSelect: () => openAddToPlaylist(track) });
+    if (onToggleHidden) entries.push({
+      label: hidden ? "Unhide song" : "Hide song",
+      icon: hidden ? <Eye size={14} /> : <EyeOff size={14} />,
+      onSelect: () => onToggleHidden(track),
+    });
     if (onRemoveFromPlaylist) entries.push({
       label: "Remove from this playlist",
       icon: <Trash2 size={14} />,
@@ -147,6 +164,9 @@ function TrackRowImpl({
       entries.push({ label: "Start radio", icon: <Radio size={14} />, onSelect: () => { playTrackRadio(track); } });
       // credits come from Spotify's own catalogue
       if (!isApple()) entries.push({ label: "Show credits", icon: <Info size={14} />, onSelect: () => useCreditsStore.getState().open(track) });
+    }
+    if (!isApple() && !isEpisodeId(track.id) && !track.id.startsWith("spotify:") && !track.id.includes(":")) {
+      entries.push({ label: "Go to song", icon: <Music size={14} />, onSelect: () => navigate(`/track/${track.id}`) });
     }
     if (track.artists[0]) entries.push({ label: "Go to artist", icon: <User size={14} />, onSelect: () => navigate(`/artist/${track.artists[0].id}`) });
     if (track.album) entries.push({ label: "Go to album", icon: <Disc3 size={14} />, onSelect: () => navigate(`/album/${track.album!.id}`) });
@@ -198,7 +218,9 @@ function TrackRowImpl({
           background: hover ? "var(--color-surface-hover, rgba(255,255,255,0.06))" : baseBg,
           cursor: onPlay ? "pointer" : "default",
           userSelect: "none",
+          opacity: hidden ? 0.42 : undefined,
         } as React.CSSProperties}
+        data-hidden={hidden || undefined}
       >
         {/* Left Slot: Track Number or Play/Pause Button with blur+scale morph */}
         {(index != null || onPlay) && (
@@ -414,6 +436,7 @@ export function useTrackRowActions(
   mutateRef.current = toggleLike.mutate;
   const playRef = useRef<(index: number) => void>(() => {});
   const removeRef = useRef<((track: TrackItem) => void) | undefined>(undefined);
+  const hideRef = useRef<((track: TrackItem) => void) | undefined>(undefined);
 
   const onPlay = useCallback((_track: TrackItem, index = 0) => {
     playRef.current(index);
@@ -424,12 +447,20 @@ export function useTrackRowActions(
   const onRemove = useCallback((track: TrackItem) => {
     removeRef.current?.(track);
   }, []);
-  const setHandlers = (playAt: (index: number) => void, remove?: (track: TrackItem) => void) => {
+  const onToggleHidden = useCallback((track: TrackItem) => {
+    hideRef.current?.(track);
+  }, []);
+  const setHandlers = (
+    playAt: (index: number) => void,
+    remove?: (track: TrackItem) => void,
+    toggleHidden?: (track: TrackItem) => void,
+  ) => {
     playRef.current = playAt;
     removeRef.current = remove;
+    hideRef.current = toggleHidden;
   };
 
-  return { onPlay, onToggleLike, onRemove, setHandlers };
+  return { onPlay, onToggleLike, onRemove, onToggleHidden, setHandlers };
 }
 
 export const TrackRow = memo(TrackRowImpl, (prev, next) => {
@@ -443,6 +474,8 @@ export const TrackRow = memo(TrackRowImpl, (prev, next) => {
     prev.onPlay === next.onPlay &&
     prev.onQueue === next.onQueue &&
     prev.onToggleLike === next.onToggleLike &&
-    prev.onRemoveFromPlaylist === next.onRemoveFromPlaylist
+    prev.onRemoveFromPlaylist === next.onRemoveFromPlaylist &&
+    prev.hidden === next.hidden &&
+    prev.onToggleHidden === next.onToggleHidden
   );
 });

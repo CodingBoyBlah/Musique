@@ -1,4 +1,4 @@
-import { useState, useMemo } from "react";
+import { useEffect, useState, useMemo } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { motion } from "framer-motion";
 import { Check, UserPlus, Link2, Globe, Radio } from "@/lib/icons";
@@ -38,7 +38,12 @@ import { useReflowPulse } from "../hooks/useReflowPulse";
 import { isUpcoming, releaseDateMs } from "../utils/fmt";
 import { prefetchAlbum } from "../lib/prefetch";
 import type { AlbumItem } from "../types/spotify";
+import { useUIStore } from "../store/ui.store";
+import { useStagedList } from "../hooks/useStagedList";
+import { splitDiscography, type DiscographyTab } from "../lib/discography";
 import "../styles/artist.css";
+import { ArtistLikedSongs } from "../components/ui/ArtistLikedSongs";
+import { ArtistPickCard } from "../components/ui/ArtistPickCard";
 
 const TOP_TRACKS_COLLAPSED = 5;
 
@@ -173,9 +178,64 @@ export default function ArtistPage() {
 
   return (
     <div className="flex flex-col" onContextMenu={openMenu(shareEntries)}>
-      {/* the same header as every album, playlist and profile page: the
-          portrait, the eyebrow, the title, its meta line and the buttons */}
-      <PageHeader round imageUrl={data.image_url} eyebrow={overview?.verified ? "Verified artist" : "Artist"} title={data.name}>
+      {overview?.header_image ? (
+        /* a full-bleed banner, the way the artist's own page looks in Spotify
+           and Apple Music: their header image edge to edge, the name on it */
+        <>
+          <ArtistHero
+            imageUrl={overview.header_image}
+            tintUrl={data.image_url}
+            name={data.name}
+            verified={overview.verified}
+          >
+        {(overview?.monthly_listeners != null || genres.length > 0) && (
+              <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4, flexWrap: "wrap", fontSize: 14.5 }}>
+                {overview?.monthly_listeners != null && (
+                  <span className="tnum" style={{ fontWeight: 700, color: "#ffffff" }}>
+                    {overview.monthly_listeners.toLocaleString()} monthly listeners
+                  </span>
+                )}
+                {genres.map((g, i) => (
+                  <span key={g} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    {(i > 0 || overview?.monthly_listeners != null) && (
+                      <span aria-hidden style={{ color: "rgba(255, 255, 255, 0.35)", fontSize: 10, userSelect: "none" }}>•</span>
+                    )}
+                    <span style={{ fontWeight: 500, color: "rgba(255, 255, 255, 0.65)", textTransform: "capitalize" }}>{g}</span>
+                  </span>
+                ))}
+              </div>
+            )}
+          </ArtistHero>
+          <div className="artist-hero-actions">
+        <PlayActions
+              tracks={topTracks}
+              contextId={contextId}
+              pinItem={artistItem}
+              accessory={
+                <>
+                  {followButton}
+                  <Tooltip label="Artist radio" side="top">
+                    <motion.button
+                      type="button"
+                      aria-label={`${data.name} radio`}
+                      className="ghost-pill focus-ring"
+                      onClick={() => playStation(`spotify:artist:${data.id}`, data.name, openRadio)}
+                      whileTap={PRESS}
+                      transition={PRESS_TRANSITION}
+                      style={{ height: 36, width: 36, borderRadius: 99, color: "#ffffff", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", flexShrink: 0 }}
+                    >
+                      <Radio size={15} strokeWidth={2.1} />
+                    </motion.button>
+                  </Tooltip>
+                </>
+              }
+            />
+          </div>
+        </>
+      ) : (
+        /* no banner: the same header as every album, playlist and profile
+           page, with the round portrait */
+        <PageHeader round imageUrl={data.image_url} eyebrow={overview?.verified ? "Verified artist" : "Artist"} title={data.name}>
         {(overview?.monthly_listeners != null || genres.length > 0) && (
           <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4, flexWrap: "wrap", fontSize: 14.5 }}>
             {overview?.monthly_listeners != null && (
@@ -216,17 +276,28 @@ export default function ArtistPage() {
             </>
           }
         />
-      </PageHeader>
+        </PageHeader>
+      )}
 
       <div style={{ display: "flex", flexDirection: "column", gap: "clamp(28px, 4vw, 44px)", paddingTop: 8 }}>
-        {(topTracks.length > 0 || latest) && (
+        {(topTracks.length > 0 || latest || overview?.pick) && (
           <div className="artist-top">
-            <div className="artist-top__grid" data-latest={!!latest && topTracks.length > 0}>
-              {latest && (
-                <section aria-labelledby="artist-latest">
-                  <SectionTitle id="artist-latest">Latest release</SectionTitle>
-                  <LatestRelease album={latest} />
-                </section>
+            <div className="artist-top__grid" data-latest={(!!latest || !!overview?.pick) && topTracks.length > 0}>
+              {(latest || overview?.pick) && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 24, minWidth: 0 }}>
+                  {overview?.pick && (
+                    <section aria-labelledby="artist-pick">
+                      <SectionTitle id="artist-pick">Artist pick</SectionTitle>
+                      <ArtistPickCard pick={overview.pick} artistName={data.name} />
+                    </section>
+                  )}
+                  {latest && (
+                    <section aria-labelledby="artist-latest">
+                      <SectionTitle id="artist-latest">Latest release</SectionTitle>
+                      <LatestRelease album={latest} />
+                    </section>
+                  )}
+                </div>
               )}
               {topTracks.length > 0 && (
                 <section aria-labelledby="artist-popular" style={{ minWidth: 0 }}>
@@ -280,20 +351,9 @@ export default function ArtistPage() {
           </div>
         )}
 
-        <Shelf
-          id="artist-albums"
-          title="Albums"
-          items={data.albums}
-          getKey={(al) => al.id}
-          renderItem={(al, i) => <AlbumCard album={al} index={i} />}
-        />
-        <Shelf
-          id="artist-singles"
-          title="Singles & EPs"
-          items={data.singles}
-          getKey={(al) => al.id}
-          renderItem={(al, i) => <AlbumCard album={al} index={i} />}
-        />
+        {<ArtistLikedSongs artistId={data.id} artistName={data.name} />}
+
+        <Discography albums={data.albums} singles={data.singles} compilations={extras?.compilations ?? []} />
         <Shelf
           id="artist-appears-on"
           title="Appears on"
@@ -339,6 +399,108 @@ export default function ArtistPage() {
       </div>
       {menuEl}
     </div>
+  );
+}
+
+/* The banner: the header image across the page's full width, darkened toward
+   the bottom so the name stays readable on any photo. */
+function ArtistHero({
+  imageUrl,
+  tintUrl,
+  name,
+  verified,
+  children,
+}: {
+  imageUrl: string;
+  tintUrl: string | null;
+  name: string;
+  verified: boolean;
+  children: React.ReactNode;
+}) {
+  const setPageTint = useUIStore((s) => s.setPageTint);
+  useEffect(() => {
+    setPageTint(tintUrl ?? imageUrl);
+    return () => setPageTint(null);
+  }, [tintUrl, imageUrl, setPageTint]);
+  const [loaded, setLoaded] = useState(false);
+  return (
+    <header className="artist-hero">
+      <img
+        className="artist-hero__img"
+        src={imageUrl}
+        alt=""
+        decoding="async"
+        data-loaded={loaded || undefined}
+        onLoad={() => setLoaded(true)}
+      />
+      <div className="artist-hero__scrim" aria-hidden />
+      <div className="artist-hero__text">
+        {verified && (
+          <p className="artist-hero__badge">
+            <span className="artist-hero__tick" aria-hidden>
+              <Check size={11} strokeWidth={3} />
+            </span>
+            Verified artist
+          </p>
+        )}
+        <h1 className="artist-hero__name" title={name}>{name}</h1>
+        {children}
+      </div>
+    </header>
+  );
+}
+
+const TAB_LABELS: Record<DiscographyTab, string> = {
+  albums: "Albums",
+  singles: "Singles & EPs",
+  compilations: "Compilations",
+};
+
+/* Albums / Singles & EPs / Compilations as tabs over one shelf. Only the tabs
+   with releases show; a long discography is staged in like the other long
+   lists so the page arrives at once. */
+function Discography({
+  albums,
+  singles,
+  compilations,
+}: {
+  albums: AlbumItem[];
+  singles: AlbumItem[];
+  compilations: AlbumItem[];
+}) {
+  const groups = useMemo(() => splitDiscography(albums, singles, compilations), [albums, singles, compilations]);
+  const tabs = (Object.keys(TAB_LABELS) as DiscographyTab[]).filter((t) => groups[t].length > 0);
+  const [picked, setPicked] = useState<DiscographyTab | null>(null);
+  const tab = picked && groups[picked].length > 0 ? picked : tabs[0];
+  const shown = useStagedList(tab ? groups[tab] : [], 16);
+  if (!tab) return null;
+  return (
+    <Shelf
+      id="artist-discography"
+      title="Discography"
+      items={shown as AlbumItem[]}
+      getKey={(al) => al.id}
+      renderItem={(al, i) => <AlbumCard album={al} index={i} />}
+      extra={
+        tabs.length > 1 && (
+          <div className="artist-disco-tabs" role="tablist" aria-label="Discography">
+            {tabs.map((t) => (
+              <button
+                key={t}
+                type="button"
+                role="tab"
+                aria-selected={t === tab}
+                className="artist-disco-tab focus-ring"
+                onClick={() => setPicked(t)}
+              >
+                {TAB_LABELS[t]}
+                <span className="artist-disco-count tnum">{groups[t].length}</span>
+              </button>
+            ))}
+          </div>
+        )
+      }
+    />
   );
 }
 

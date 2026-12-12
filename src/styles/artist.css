@@ -89,3 +89,182 @@
         width: 100%;
     }
 }
+
+/* ---------- Banner header (when the artist has a header image) ---------- */
+
+/* bleeds out of <main>'s padding (20px top, clamp(14px, 2.5vw, 32px) sides)
+   so the photo runs edge to edge of the page card */
+.artist-hero {
+    --bleed-x: clamp(14px, 2.5vw, 32px);
+    position: relative;
+    margin: -20px calc(-1 * var(--bleed-x)) 0;
+    height: clamp(240px, 32vw, 400px);
+    overflow: hidden;
+    display: flex;
+    align-items: flex-end;
+    isolation: isolate;
+}
+.artist-hero__img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: center 22%;
+    z-index: -2;
+    opacity: 0;
+    transition: opacity 0.35s var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.artist-hero__img[data-loaded] {
+    opacity: 1;
+}
+.artist-hero__scrim {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background:
+        linear-gradient(to bottom, rgba(0, 0, 0, 0.18) 0%, rgba(0, 0, 0, 0) 30%, rgba(0, 0, 0, 0.35) 62%, rgba(0, 0, 0, 0.72) 100%);
+}
+.artist-hero__text {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+    width: 100%;
+    padding: 0 var(--bleed-x) clamp(18px, 2.4vw, 28px);
+}
+.artist-hero__badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: #fff;
+    text-shadow: 0 1px 8px rgba(0, 0, 0, 0.5);
+}
+.artist-hero__tick {
+    display: grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: #3d91f4;
+    color: #fff;
+}
+.artist-hero__name {
+    margin: 0;
+    font-weight: 900;
+    font-size: clamp(36px, 7vw, 88px);
+    line-height: 1;
+    letter-spacing: -0.035em;
+    color: #fff;
+    text-shadow: 0 2px 24px rgba(0, 0, 0, 0.35);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.artist-hero-actions {
+    padding: 18px 0 8px;
+}
+
+/* ---------- Discography tabs ---------- */
+
+.artist-disco-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-right: 6px;
+}
+.artist-disco-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--color-text);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+.artist-disco-tab[aria-selected="true"] {
+    background: #fff;
+    color: #000;
+}
+.artist-disco-count {
+    font-size: 11px;
+    opacity: 0.55;
+}
+@media (hover: hover) {
+    .artist-disco-tab:not([aria-selected="true"]):hover {
+        background: rgba(255, 255, 255, 0.12);
+        color: var(--color-text-hi);
+    }
+}
+@media (prefers-reduced-motion: reduce) {
+    .artist-hero__img,
+    .artist-disco-tab {
+        transition: none;
+    }
+}
+
+/* Artist pick */
+.artist-pick-link {
+    display: block;
+    color: inherit;
+    text-decoration: none;
+    border-radius: 12px;
+}
+.artist-pick {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 10px;
+    margin: 0 -10px;
+    border-radius: 12px;
+    transition: background-color 0.15s ease;
+}
+.artist-pick-link:hover .artist-pick {
+    background: var(--color-surface-hover, rgba(255, 255, 255, 0.06));
+}
+.artist-pick__art {
+    width: 88px;
+    height: 88px;
+    flex-shrink: 0;
+    border-radius: 8px;
+    overflow: hidden;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.4);
+}
+.artist-pick__comment {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.35;
+    color: var(--color-text);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+.artist-pick__by {
+    font-weight: 700;
+    color: var(--color-text-hi);
+}
+.artist-pick__title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--color-text-hi);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.artist-pick__sub {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--color-text-dim);
+}

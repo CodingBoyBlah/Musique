@@ -1,4 +1,9 @@
+import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
+import { getSimilarAlbums } from "../api/internal";
+import { Shelf } from "../components/ui/Shelf";
+import { MediaTile } from "../components/ui/MediaTile";
+import { useIsApple } from "../hooks/useProvider";
 import { useParams, Link } from "react-router-dom";
 import { motion } from "framer-motion";
 import { Pin, Radio } from "@/lib/icons";
@@ -217,7 +222,33 @@ export default function AlbumPage() {
           />
         </section>
       )}
+      {tracks[0] && <YouMightAlsoLike trackId={tracks[0].id} albumId={data.id} />}
       {menuEl}
+    </div>
+  );
+}
+
+/* "You might also like": albums Spotify recommends from this album's songs */
+function YouMightAlsoLike({ trackId, albumId }: { trackId: string; albumId: string }) {
+  const isApple = useIsApple();
+  const { data: albums = [] } = useQuery({
+    queryKey: ["similar-albums", trackId],
+    queryFn: () => getSimilarAlbums(trackId),
+    enabled: !isApple && !trackId.includes(":"),
+    staleTime: 12 * 60 * 60_000,
+    retry: false,
+  });
+  const shown = albums.filter((a) => a.id !== albumId);
+  if (shown.length < 2) return null;
+  return (
+    <div style={{ marginTop: 28 }}>
+      <Shelf
+        id="album-similar"
+        title="You might also like"
+        items={shown}
+        getKey={(a) => a.id}
+        renderItem={(a, i) => <MediaTile to={`/album/${a.id}`} imageUrl={a.image_url} title={a.name} subtitle={a.subtitle} index={i} />}
+      />
     </div>
   );
 }
