@@ -181,6 +181,28 @@ pub async fn get_episode(app: AppHandle, id: String) -> Result<EpisodeItem, AppE
     episode_from(&v, None).ok_or_else(|| AppError::NotFound(format!("episode {id}")))
 }
 
+/// many episodes at once (Your Episodes), in the order asked, 50 per request
+#[tauri::command]
+pub async fn get_episodes(app: AppHandle, ids: Vec<String>) -> Result<Vec<EpisodeItem>, AppError> {
+    let ids: Vec<String> = ids
+        .into_iter()
+        .filter(|i| !i.is_empty() && i.len() <= 32 && i.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .take(500)
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let token = tok(&app).await?;
+    let mut out = Vec::new();
+    for chunk in ids.chunks(50) {
+        let v: Value = crate::spotify::spotify_get(&token, &format!("{BASE}/episodes?ids={}&market=from_token", chunk.join(","))).await?;
+        if let Some(items) = v.get("episodes").and_then(|x| x.as_array()) {
+            out.extend(items.iter().filter_map(|e| episode_from(e, None)));
+        }
+    }
+    Ok(out)
+}
+
 /// every show you follow, newest follow first
 #[tauri::command]
 pub async fn get_saved_shows(app: AppHandle) -> Result<Vec<ShowItem>, AppError> {

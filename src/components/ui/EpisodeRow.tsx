@@ -11,6 +11,7 @@ import { useQueueStore } from "../../store/queue.store";
 import { shareSpotifyLink } from "../../lib/share";
 import { toast } from "../../store/toast.store";
 import type { EpisodeItem } from "../../types/podcast";
+import { useSavedEpisodes } from "../../hooks/useSavedEpisodes";
 
 const releaseLabelCache = new Map<string, string>();
 let releaseLabelYear = new Date().getFullYear();
@@ -63,8 +64,17 @@ export const EpisodeRow = memo(function EpisodeRow({
   const date = releaseLabel(episode.release_date);
   const baseBg = index != null && index % 2 === 0 ? "rgba(255,255,255,0.032)" : "transparent";
 
+  const saved = useSavedEpisodes();
+  const isSaved = saved.isSaved(episode.id);
   const getMenu = (): MenuEntry[] => [
     { label: playing ? "Pause" : "Play", icon: <Play size={14} />, onSelect: onPlay },
+    ...(saved.enabled
+      ? [{
+          label: isSaved ? "Remove from Your Episodes" : "Add to Your Episodes",
+          icon: isSaved ? <Check size={14} /> : <Plus size={14} />,
+          onSelect: () => void saved.toggle(episode.id),
+        }]
+      : []),
     {
       label: "Add to queue",
       icon: <Plus size={14} />,
@@ -171,6 +181,24 @@ export const EpisodeRow = memo(function EpisodeRow({
               </span>
             </Tooltip>
           )
+        )}
+
+        {saved.enabled && (hover || isSaved) && (
+          <Tooltip label={isSaved ? "Remove from Your Episodes" : "Add to Your Episodes"} side="top">
+            <button
+              type="button"
+              className="btn-icon focus-ring"
+              aria-label={isSaved ? `Remove ${episode.name} from Your Episodes` : `Add ${episode.name} to Your Episodes`}
+              aria-pressed={isSaved}
+              onClick={(e) => {
+                e.stopPropagation();
+                void saved.toggle(episode.id);
+              }}
+              style={{ width: 28, height: 28, borderRadius: "50%", flexShrink: 0, color: isSaved ? "var(--color-accent)" : "rgba(255,255,255,0.7)" }}
+            >
+              {isSaved ? <Check size={15} strokeWidth={2.6} /> : <Plus size={15} strokeWidth={2.4} />}
+            </button>
+          </Tooltip>
         )}
 
         <span className="tnum t-caption" style={{ fontSize: 12.5, flexShrink: 0, minWidth: 40, textAlign: "right", color: "rgba(255,255,255,0.35)" }}>

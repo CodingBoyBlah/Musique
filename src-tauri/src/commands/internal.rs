@@ -18,6 +18,65 @@ pub async fn get_tracks_metadata(app: AppHandle, ids: Vec<String>) -> Result<Vec
     crate::internal::metadata::tracks(&app, &ids).await
 }
 
+// ── recommended songs (playlistextender) ─────────────────────────────────────
+
+/// track ids out of a playlistextender answer, in order, once each
+pub(crate) fn extender_ids(reply: &serde_json::Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in reply.get("recommendedTracks").and_then(|v| v.as_array()).into_iter().flatten() {
+        let id = t
+            .get("uri")
+            .and_then(|u| u.as_str())
+            .and_then(|u| u.strip_prefix("spotify:track:"))
+            .or_else(|| t.get("id").and_then(|v| v.as_str()))
+            .or_else(|| t.get("originalId").and_then(|v| v.as_str()))
+            .filter(|id| !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_alphanumeric()));
+        if let Some(id) = id {
+            if !out.iter().any(|x| x == id) {
+                out.push(id.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Spotify's "Recommended songs" for a playlist, the songs Smart Shuffle mixes
+/// in as well. `skip` holds track ids already shown or already in the list.
+#[tauri::command]
+pub async fn get_playlist_recommendations(
+    app: AppHandle,
+    playlist_id: String,
+    skip: Vec<String>,
+    count: Option<u32>,
+) -> Result<Vec<TrackItem>, AppError> {
+    if crate::apple::is_active() {
+        return Ok(Vec::new());
+    }
+    if playlist_id.is_empty() || !playlist_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(AppError::InvalidInput("not a playlist".into()));
+    }
+    let skip: Vec<String> = skip.into_iter().filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric())).take(500).collect();
+    let body = serde_json::json!({
+        "playlistURI": format!("spotify:playlist:{playlist_id}"),
+        "trackSkipIDs": skip,
+        "numResults": count.unwrap_or(10).clamp(1, 50),
+    });
+    let reply = crate::internal::spclient::send_json(&app, reqwest::Method::POST, "/playlistextender/extendp/", Some(&body)).await?;
+    let ids = extender_ids(&reply);
+    get_tracks_metadata(app, ids).await
+}
+
+#[cfg(test)]
+mod extender_tests {
+    #[test]
+    fn reads_ids_in_order_once() {
+        let v = serde_json::json!({"recommendedTracks": [
+            {"uri": "spotify:track:aaa"}, {"id": "bbb"}, {"originalId": "ccc"}, {"uri": "spotify:track:aaa"}, {"id": "bad/id"}
+        ]});
+        assert_eq!(super::extender_ids(&v), vec!["aaa", "bbb", "ccc"]);
+    }
+}
+
 // ── canvas ───────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

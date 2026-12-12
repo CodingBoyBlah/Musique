@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, memo } from "react";
+import { collectMixes } from "../lib/mixes";
 import { coverUrl } from "../lib/coverUrl";
 import { Link, useSearchParams } from "react-router-dom";
 import { motion, LayoutGroup } from "framer-motion";
-import { ListMusic, Pin, PinOff, Folder, ChevronRight } from "@/lib/icons";
+import { ListMusic, Pin, PinOff, Folder, ChevronRight, Plus, Pencil, Trash2 } from "@/lib/icons";
+import { folderUi, parentFolderOf } from "../components/ui/FolderDialogs";
+import { openCreatePlaylist } from "../components/ui/CreatePlaylistDialog";
 import { usePlaylistFolders } from "../hooks/usePlaylistFolders";
 import { findFolder, countPlaylists, type FolderItem } from "../lib/rootlist";
 import { getHomeFeed, type HomeItem, type RootItem } from "../api/internal";
@@ -217,7 +220,7 @@ function folderCovers(items: RootItem[], out: string[] = []): string[] {
 /* a folder from your library, opens in place (?folder=<id>). drawn as a
 little stack: a mosaic of what's inside on top of two sheets peeking out
 behind, so it reads as "a collection" next to single playlists. */
-const FolderCard = memo(function FolderCard({ folder, index = 0 }: { folder: FolderItem; index?: number }) {
+const FolderCard = memo(function FolderCard({ folder, index = 0, onMenu }: { folder: FolderItem; index?: number; onMenu?: (f: FolderItem, e: React.MouseEvent) => void }) {
   const [hover, setHover] = useState(false);
   const n = useMemo(() => countPlaylists(folder.children), [folder.children]);
   const covers = useMemo(() => folderCovers(folder.children), [folder.children]);
@@ -229,6 +232,7 @@ const FolderCard = memo(function FolderCard({ folder, index = 0 }: { folder: Fol
     <MotionLink
       to={`/playlists?folder=${encodeURIComponent(folder.id)}`}
       className="fx-lift"
+      onContextMenu={onMenu ? (e) => onMenu(folder, e) : undefined}
       layout="position"
       transition={getGridItemTransition(index)}
       onMouseEnter={() => setHover(true)}
@@ -297,9 +301,11 @@ export default function Playlists() {
     staleTime: 30 * 60_000,
     retry: false,
   });
+  // the account's own mixes first, then the rest Spotify made for it
+  const mixes = useMemo(() => collectMixes(feed), [feed]);
   const madeForYou = useMemo(() => {
     const out: HomeItem[] = [];
-    const seen = new Set<string>();
+    const seen = new Set<string>(mixes.map((m) => m.id));
     for (const sec of feed?.sections ?? []) {
       for (const it of sec.items) {
         if (it.kind === "playlist" && it.id.startsWith("37i9dQZ") && !seen.has(it.id)) {
@@ -309,7 +315,7 @@ export default function Playlists() {
       }
     }
     return out;
-  }, [feed]);
+  }, [feed, mixes]);
   const [params] = useSearchParams();
   const folderId = params.get("folder");
 
@@ -364,14 +370,39 @@ export default function Playlists() {
     (p: PlaylistSummary, e: React.MouseEvent) => {
       openMenu(() => {
         const pinned = isPinned(p.id);
-        return [{
+        const entries = [{
           label:  pinned ? "Unpin from sidebar" : "Pin to sidebar",
           icon:   pinned ? <PinOff size={14} /> : <Pin size={14} />,
           onSelect: () => togglePin({ id: p.id, name: p.name, image_url: p.image_url, type: "playlist" }),
         }];
+        // folders are Spotify's rootlist; only playlists in it can move
+        const parent = parentFolderOf(tree, p.id);
+        if (parent !== undefined) {
+          entries.push({
+            label: "Move to folder…",
+            icon: <Folder size={14} />,
+            onSelect: () => folderUi.move(`spotify:playlist:${p.id}`, p.name, parent),
+          });
+        }
+        return entries;
       })(e);
     },
-    [openMenu, isPinned, togglePin],
+    [openMenu, isPinned, togglePin, tree],
+  );
+
+  const handleFolderMenu = useCallback(
+    (f: FolderItem, e: React.MouseEvent) => {
+      openMenu(() => [
+        { label: "Rename folder", icon: <Pencil size={14} />, onSelect: () => folderUi.rename(f.id, f.name) },
+        {
+          label: "Move to folder…",
+          icon: <Folder size={14} />,
+          onSelect: () => folderUi.move(`folder:${f.id}`, f.name, openFolder?.folder.id ?? null),
+        },
+        { label: "Delete folder", icon: <Trash2 size={14} />, danger: true, onSelect: () => folderUi.remove(f.id, f.name) },
+      ])(e);
+    },
+    [openMenu, openFolder],
   );
 
   if (!loggedIn) {
@@ -402,7 +433,22 @@ export default function Playlists() {
             </>
           ) : "Playlists"}
         </h1>
-        <SyncButton showStatus={false} />
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => openCreatePlaylist({ folderId: openFolder?.folder.id ?? null })}
+            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+          >
+            <Plus size={14} strokeWidth={2.4} /> New playlist
+          </button>
+          {tree && (
+            <button type="button" className="btn-pill" onClick={() => folderUi.create()} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <Folder size={14} strokeWidth={2.2} /> New folder
+            </button>
+          )}
+          <SyncButton showStatus={false} />
+        </div>
       </motion.div>
 
       {/* also covers the first-visit auto sync: nothing to show yet, but
@@ -417,13 +463,28 @@ export default function Playlists() {
         <EmptyState
           icon={<ListMusic size={44} strokeWidth={1.5} style={{ color: "rgba(255,255,255,0.18)" }} />}
           title="No playlists yet"
-          description="Pull in the playlists you've made or saved on Spotify."
-          action={<SyncButton showStatus={false} prominent />}
+          description="Make your first playlist, or pull in the ones you've made or saved."
+          action={
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+              <button type="button" className="btn-primary" onClick={() => openCreatePlaylist()}>Create playlist</button>
+              <SyncButton showStatus={false} prominent />
+            </div>
+          }
         />
       )}
 
       {openFolder && playlists.length === 0 && folders.length === 0 && (
         <p className="t-caption" style={{ color: "var(--color-text-dim)" }}>This folder is empty.</p>
+      )}
+
+      {!openFolder && mixes.length > 0 && (
+        <Shelf
+          id="playlists-mixes"
+          title="Your mixes"
+          items={mixes}
+          getKey={(it) => it.id}
+          renderItem={(it, i) => <MediaTile to={`/playlist/${it.id}`} imageUrl={it.image_url} title={it.name} subtitle={it.subtitle} index={i} />}
+        />
       )}
 
       {!openFolder && madeForYou.length > 0 && (
@@ -446,7 +507,7 @@ export default function Playlists() {
         />
       )}
 
-      {!openFolder && (madeForYou.length > 0 || blends.length > 0) && (playlists.length > 0 || folders.length > 0) && (
+      {!openFolder && (mixes.length > 0 || madeForYou.length > 0 || blends.length > 0) && (playlists.length > 0 || folders.length > 0) && (
         <SectionTitle id="playlists-yours">Your playlists</SectionTitle>
       )}
 
@@ -460,7 +521,7 @@ export default function Playlists() {
           >
             <TilePresence>
               {folders.map((f, i) => (
-                <FolderCard key={`folder-${f.id}`} folder={f} index={i} />
+                <FolderCard key={`folder-${f.id}`} folder={f} index={i} onMenu={handleFolderMenu} />
               ))}
               {shownPlaylists.map((p: PlaylistSummary, i: number) => (
                 <PlaylistCard key={p.id} playlist={p} index={i} onCardMenu={handleCardMenu} />

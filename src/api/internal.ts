@@ -101,11 +101,27 @@ export interface HomeFeed {
   sections: { id: string; title: string; items: HomeItem[] }[];
   // spotify's own speed dial: recent / heavy-rotation playlists, albums, artists
   shortcuts?: HomeItem[];
+  /** the filter chips over Spotify's home (Music, Podcasts...) */
+  chips?: HomeChip[];
 }
 
-// spotify's personalised home (daily mixes, daylist, made for you...)
-export const getHomeFeed = (timeZone: string): Promise<HomeFeed> =>
-  invoke("get_home_feed", { timeZone });
+export interface HomeChip {
+  id: string;
+  label: string;
+  sub_chips: HomeChip[];
+}
+
+// spotify's personalised home (daily mixes, daylist, made for you...).
+// `facet` is a chip id: the home filtered to it
+export const getHomeFeed = (timeZone: string, facet?: string): Promise<HomeFeed> =>
+  invoke("get_home_feed", { timeZone, facet: facet ?? null });
+
+// one home shelf's "See all", 30 at a time
+export const getHomeSection = (
+  uri: string,
+  offset = 0,
+): Promise<{ section: { id: string; title: string; items: HomeItem[] }; next_offset: number | null }> =>
+  invoke("get_home_section", { uri, offset, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" });
 
 export interface ArtistOverview {
   monthly_listeners: number | null;
@@ -120,8 +136,98 @@ export interface ArtistOverview {
   featuring: HomeItem[];
   concerts: { title: string; date: string | null; venue: string | null; city: string | null }[];
   merch: { name: string; price: string | null; url: string | null; image_url: string | null }[];
+  /** "Artist pick": what the artist pinned to the top of their page */
+  pick?: {
+    item: HomeItem;
+    comment: string | null;
+    subtitle: string | null;
+    image_url: string | null;
+    background_url: string | null;
+  } | null;
 }
 
 // monthly listeners, top cities, discovered on, tour, merch (pathfinder)
 export const getArtistOverview = (id: string): Promise<ArtistOverview> =>
   invoke("get_artist_overview", { id });
+
+// ── browse (Search landing, genre & mood pages) ──────────────────────────
+export interface BrowseTile {
+  /** spotify:page:<id> */
+  uri: string;
+  title: string;
+  color: string | null;
+  image_url: string | null;
+}
+export interface BrowseSection {
+  /** spotify:section:<id> */
+  uri: string;
+  title: string;
+  subtitle: string;
+  tiles: BrowseTile[];
+  items: HomeItem[];
+  total: number;
+  next_offset: number | null;
+}
+export interface BrowsePage {
+  uri: string;
+  title: string;
+  subtitle: string;
+  color: string | null;
+  image_url: string | null;
+  sections: BrowseSection[];
+  next_offset: number | null;
+}
+export const getBrowseAll = (): Promise<BrowsePage> => invoke("get_browse_all");
+export const getBrowsePage = (uri: string, offset = 0): Promise<BrowsePage> =>
+  invoke("get_browse_page", { uri, offset });
+export const getBrowseSection = (uri: string, offset = 0): Promise<BrowseSection> =>
+  invoke("get_browse_section", { uri, offset });
+
+// ── playlist folders (rootlist start-group / end-group markers) ──────────
+export const createPlaylistFolder = (name: string): Promise<string> =>
+  invoke("create_playlist_folder", { name });
+export const renamePlaylistFolder = (id: string, name: string): Promise<void> =>
+  invoke("rename_playlist_folder", { id, name });
+export const deletePlaylistFolder = (id: string): Promise<void> =>
+  invoke("delete_playlist_folder", { id });
+/** item: `spotify:playlist:<id>` or `folder:<id>`; no folder = top of the library */
+export const moveToPlaylistFolder = (item: string, folderId: string | null): Promise<void> =>
+  invoke("move_to_playlist_folder", { item, folderId });
+
+// ── Recents (Spotify's listening history) ────────────────────────────────
+export interface RecentItem {
+  kind: "album" | "playlist" | "artist" | "track" | "show" | "episode" | "collection" | "your-episodes";
+  id: string;
+  title: string;
+  subtitle: string;
+  image_url: string | null;
+  /** yyyy-mm-dd */
+  date: string | null;
+  /** songs played from this album / playlist */
+  played_count: number;
+}
+export interface RecentsPage {
+  items: RecentItem[];
+  next_offset: number | null;
+}
+export const getRecents = (offset = 0): Promise<RecentsPage> => invoke("get_recents", { offset });
+
+// Spotify's "Recommended songs" for a playlist (playlistextender); `skip`
+// holds track ids already shown or already in it
+export const getPlaylistRecommendations = (playlistId: string, skip: string[], count = 10): Promise<TrackItem[]> =>
+  invoke("get_playlist_recommendations", { playlistId, skip, count });
+
+// ── song page (getTrack) and "You might also like" ───────────────────────
+export interface TrackPage {
+  id: string;
+  name: string;
+  playcount: number | null;
+  duration_ms: number;
+  explicit: boolean;
+  artists: { id: string; name: string; image_url: string | null }[];
+  album: { id: string; name: string; image_url: string | null; release_date: string | null; album_type: string | null } | null;
+  track_number: number | null;
+  disc_number: number | null;
+}
+export const getTrackPage = (id: string): Promise<TrackPage> => invoke("get_track_page", { id });
+export const getSimilarAlbums = (trackId: string): Promise<HomeItem[]> => invoke("get_similar_albums", { trackId });

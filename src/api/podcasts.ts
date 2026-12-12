@@ -24,3 +24,10 @@ export const getEpisodeTranscript = (id: string): Promise<Transcript | null> =>
 
 // video podcast info: whether it's video, and a preview clip to loop
 export const getEpisodeMedia = (id: string): Promise<EpisodeMedia> => invoke("get_episode_media", { id });
+
+// Your Episodes (Spotify's "listenlater" set): ids newest saved first
+export const getSavedEpisodeIds = (): Promise<string[]> => invoke("get_saved_episode_ids");
+export const setEpisodeSaved = (id: string, saved: boolean): Promise<void> =>
+  invoke("set_episode_saved", { id, saved });
+// many episodes at once, in the order asked
+export const getEpisodes = (ids: string[]): Promise<EpisodeItem[]> => invoke("get_episodes", { ids });

@@ -2,8 +2,13 @@ import { useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
 import { motion } from "framer-motion";
 import { Heart, Users, Disc3, Mic } from "@/lib/icons";
-import { useQuery } from "@tanstack/react-query";
-import { getSavedShows } from "../api/podcasts";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { getSavedShows, getEpisodes } from "../api/podcasts";
+import { useSavedEpisodes } from "../hooks/useSavedEpisodes";
+import { EpisodeRow } from "../components/ui/EpisodeRow";
+import { usePlayEpisodes } from "../hooks/usePlayEpisodes";
+import { EPISODE_PREFIX } from "../utils/episode";
+import { SectionTitle } from "../components/ui/SectionTitle";
 import { MediaTile } from "../components/ui/MediaTile";
 import { useAuthStore } from "../store/auth.store";
 import { EmptyState } from "../components/ui/EmptyState";
@@ -205,6 +210,34 @@ function ArtistsTab() {
 
 // library page
 
+// Your Episodes: the episodes you saved, newest first
+function YourEpisodes() {
+  const { ids } = useSavedEpisodes();
+  const wanted = ids.slice(0, 100);
+  const { data: episodes = [] } = useQuery({
+    queryKey: ["library", "saved-episodes", "items", wanted.join(",")],
+    queryFn: () => getEpisodes(wanted),
+    enabled: wanted.length > 0,
+    staleTime: 60_000,
+    placeholderData: keepPreviousData,
+  });
+  const play = usePlayEpisodes(episodes, "your-episodes");
+  const currentId = usePlayerStore((s) => s.currentId);
+  const isPlaying = usePlayerStore((s) => s.isPlaying);
+  if (ids.length === 0) return null;
+  return (
+    <section aria-labelledby="lib-your-episodes" style={{ marginBottom: 28 }}>
+      <SectionTitle id="lib-your-episodes">Your Episodes</SectionTitle>
+      <div style={{ display: "flex", flexDirection: "column" }}>
+        {episodes.map((ep, i) => {
+          const active = currentId === `${EPISODE_PREFIX}${ep.id}`;
+          return <EpisodeRow key={ep.id} episode={ep} index={i} active={active} playing={active && isPlaying} onPlay={() => play(i)} showShow />;
+        })}
+      </div>
+    </section>
+  );
+}
+
 // shows you follow
 function PodcastsTab() {
   const { data: shows = [], isLoading } = useQuery({
@@ -215,19 +248,26 @@ function PodcastsTab() {
   if (isLoading) return <CardGridSkeleton count={10} />;
   if (shows.length === 0) {
     return (
+      <>
+      <YourEpisodes />
       <EmptyState
         icon={<Mic size={22} />}
         title="No podcasts yet"
         description="Follow a show and it lands here. Search finds podcasts too."
       />
+      </>
     );
   }
   return (
+    <>
+    <YourEpisodes />
+    <SectionTitle id="lib-shows">Shows</SectionTitle>
     <AlbumGrid>
       {shows.map((s, i) => (
         <MediaTile key={s.id} to={`/show/${s.id}`} imageUrl={s.image_url} title={s.name} subtitle={s.publisher} index={i} />
       ))}
     </AlbumGrid>
+    </>
   );
 }
 

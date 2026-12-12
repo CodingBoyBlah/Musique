@@ -93,3 +93,33 @@ export const unfollowPlaylist = (id: string): Promise<void> =>
 
 export const isPlaylistFollowed = (id: string): Promise<boolean> =>
   invoke("is_playlist_followed", { id });
+
+// ── Hide song / taste profile (collection sets playcontextbans, ignoreinrecs) ──
+export const getHiddenTracks = (contextUri: string): Promise<string[]> =>
+  invoke("get_hidden_tracks", { contextUri });
+export const setTrackHidden = (trackUri: string, contextUri: string, hidden: boolean): Promise<void> =>
+  invoke("set_track_hidden", { trackUri, contextUri, hidden });
+export const getTasteExcluded = (): Promise<string[]> => invoke("get_taste_excluded");
+export const setTasteExcluded = (playlistUri: string, excluded: boolean): Promise<void> =>
+  invoke("set_taste_excluded", { playlistUri, excluded });
+
+// your liked songs by one artist (from the synced library), newest first
+export const getLikedSongsByArtist = (artistId: string): Promise<TrackItem[]> =>
+  invoke("get_liked_songs_by_artist", { artistId });
+
+// move one song within a playlist: the `occurrence`th copy of `trackId` goes
+// right before the `beforeOccurrence`th copy of `beforeTrackId` (end when null)
+export const movePlaylistTrack = (
+  playlistId: string,
+  trackId: string,
+  occurrence: number,
+  beforeTrackId: string | null,
+  beforeOccurrence: number,
+): Promise<void> =>
+  invoke("move_playlist_track", { playlistId, trackId, occurrence, beforeTrackId, beforeOccurrence });
+
+// collaborators: a week-long invite link, and who can edit (owner first)
+export interface PlaylistMember { username: string; name: string | null; image_url: string | null; is_owner: boolean }
+export const createPlaylistInvite = (id: string): Promise<string> => invoke("create_playlist_invite", { id });
+export const getPlaylistCollaborators = (id: string): Promise<PlaylistMember[]> =>
+  invoke("get_playlist_collaborators", { id });

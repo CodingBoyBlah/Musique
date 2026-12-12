@@ -162,13 +162,37 @@ pub async fn get_liked_songs(
     .bind(offset)
     .fetch_all(&pool)
     .await?;
+    liked_rows_to_items(&pool, rows).await
+}
 
+/// your liked songs by one artist, newest first ("Liked songs" on an artist page)
+#[tauri::command]
+pub async fn get_liked_songs_by_artist(app: AppHandle, artist_id: String) -> Result<Vec<TrackItem>, AppError> {
+    let pool = app.state::<AppState>().db.clone();
+    let rows = sqlx::query_as::<_, LikedTrackRow>(
+        "SELECT t.id, t.name, t.duration_ms, t.explicit, t.popularity, t.preview_url,
+                t.album_id, al.name AS album_name, al.album_type, al.image_url AS album_image,
+                al.release_date
+         FROM saved_tracks st
+         JOIN tracks t ON t.id = st.track_id
+         LEFT JOIN albums al ON al.id = t.album_id
+         WHERE t.id IN (SELECT track_id FROM track_artists WHERE artist_id = ?)
+         ORDER BY st.added_at DESC
+         LIMIT 500",
+    )
+    .bind(&artist_id)
+    .fetch_all(&pool)
+    .await?;
+    liked_rows_to_items(&pool, rows).await
+}
+
+async fn liked_rows_to_items(pool: &sqlx::SqlitePool, rows: Vec<LikedTrackRow>) -> Result<Vec<TrackItem>, AppError> {
     if rows.is_empty() {
         return Ok(Vec::new());
     }
 
     let track_ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
-    let mut artists_by_track = fetch_artists_for_tracks(&pool, &track_ids).await?;
+    let mut artists_by_track = fetch_artists_for_tracks(pool, &track_ids).await?;
 
     let result = rows
         .into_iter()
