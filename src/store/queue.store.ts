@@ -5,8 +5,8 @@ import type { TrackItem } from "../types/spotify";
 import { usePlayerStore } from "./player.store";
 import { remoteAddToQueue, remoteSetShuffle, remoteSetRepeat, type RemoteRepeat } from "../api/connect";
 import { toast } from "./toast.store";
-import { jamRole } from "./jam.store";
-import { jamCycleRepeat, jamEnqueue, jamToggleShuffle } from "../lib/jam";
+import { jamRole, nativeHost } from "./jam.store";
+import { jamCycleRepeat, jamEnqueue, jamToggleShuffle, nativeHostEnqueue } from "../lib/jam";
 
 const PERSIST_CAP = 1000;
 
@@ -15,6 +15,22 @@ const PERSIST_CAP = 1000;
 export const LIKED_SONGS_URI = "spotify:collection:tracks";
 
 type Repeat = "none" | "one" | "all";
+
+/* Songs queued by hand play before the rest of the context, the way they do
+   in Spotify: they sit at the front of `queue` as one block, flagged
+   `queued`. Everything after the block comes from the context (or radio). */
+export type QueueEntry = TrackItem & {
+  queued?: true;
+  // mixed in by Smart Shuffle: a recommendation, not part of the context
+  smart?: true;
+};
+
+/** How many entries at the front of the queue were queued by hand. */
+export function queuedCount(queue: readonly QueueEntry[]): number {
+  let n = 0;
+  while (n < queue.length && queue[n].queued) n++;
+  return n;
+}
 
 function shuffled<T>(arr: T[]): T[] {
   const a = [...arr];
@@ -26,7 +42,7 @@ function shuffled<T>(arr: T[]): T[] {
 }
 
 interface QueueStore {
-  queue:         TrackItem[];
+  queue:         QueueEntry[];
   history:       TrackItem[];
   contextTracks: TrackItem[];     // full ordered list of the current play context
   contextId:     string | null;   // id of the playlist/album/etc playing right now
@@ -35,6 +51,8 @@ interface QueueStore {
   // null for the app's own contexts (search, radio, made for you...)
   contextUri:    string | null;
   shuffle:       boolean;
+  // Smart Shuffle: shuffle with recommendations mixed in (shuffle stays on)
+  smart:         boolean;
   repeat:        Repeat;
 
   enqueue:       (track: TrackItem) => void;
@@ -72,6 +90,7 @@ export const useQueueStore = create<QueueStore>()(
       contextId:     null,
       contextUri:    null,
       shuffle:       false,
+      smart:         false,
       repeat:        "none",
 
       // each queue entry gets its own object, even when the same track is
@@ -84,6 +103,11 @@ export const useQueueStore = create<QueueStore>()(
           jamEnqueue(track);
           return;
         }
+        // hosting on the native engine: this queue is the jam's
+        if (nativeHost()) {
+          nativeHostEnqueue(track);
+          return;
+        }
         // another device is playing: the queue that matters is spotify's own
         if (usePlayerStore.getState().isRemotePlayback) {
           remoteAddToQueue(track.id)
@@ -91,7 +115,11 @@ export const useQueueStore = create<QueueStore>()(
             .catch(() => toast.error("Couldn't queue on the remote device"));
           return;
         }
-        set((s) => ({ queue: [...s.queue, { ...track }] }));
+        // after the songs already queued, before the context carries on
+        set((s) => {
+          const at = queuedCount(s.queue);
+          return { queue: [...s.queue.slice(0, at), { ...track, queued: true }, ...s.queue.slice(at)] };
+        });
       },
 
       playContext: (tracks, startIndex, contextId = null, contextUri = null) => {
@@ -104,6 +132,7 @@ export const useQueueStore = create<QueueStore>()(
           history:       [],
           queue:         tracks.slice(startIndex + 1),
           shuffle:       false,
+          smart:         false,
         });
         return start;
       },
@@ -119,6 +148,7 @@ export const useQueueStore = create<QueueStore>()(
           history:       [],
           queue:         rest,
           shuffle:       true,
+          smart:         false,
         });
         return start;
       },
@@ -129,7 +159,11 @@ export const useQueueStore = create<QueueStore>()(
           jamEnqueue(track);
           return;
         }
-        set((s) => ({ queue: [{ ...track }, ...s.queue] }));
+        if (nativeHost()) {
+          nativeHostEnqueue(track);
+          return;
+        }
+        set((s) => ({ queue: [{ ...track, queued: true }, ...s.queue] }));
       },
 
       appendTracks: (tracks) =>
@@ -171,10 +205,21 @@ export const useQueueStore = create<QueueStore>()(
           });
           return;
         }
+        const st = get();
+        // shuffle -> Smart Shuffle, where Spotify offers it (a context to
+        // recommend from)
+        if (st.shuffle && !st.smart && smartShuffleAvailable(st.contextUri)) {
+          set({ smart: true });
+          toast("Smart Shuffle on");
+          void fillSmartShuffle();
+          return;
+        }
         set((s) => {
+          // songs queued by hand keep their place and order either way
+          const lead = s.queue.slice(0, queuedCount(s.queue));
           if (!s.shuffle) {
-            // turning on: shuffle the upcoming queue
-            return { shuffle: true, queue: shuffled(s.queue) };
+            // turning on: shuffle what comes from the context
+            return { shuffle: true, queue: [...lead, ...shuffled(s.queue.slice(lead.length))] };
           }
           // turning off: put back original order of whatever's still upcoming
           if (s.contextTracks.length > 0) {
@@ -182,9 +227,9 @@ export const useQueueStore = create<QueueStore>()(
             const played    = new Set(s.history.map((t) => t.id));
             if (currentId) played.add(currentId);
             const upcoming = s.contextTracks.filter((t) => !played.has(t.id));
-            return { shuffle: false, queue: upcoming };
+            return { shuffle: false, smart: false, queue: [...lead, ...upcoming] };
           }
-          return { shuffle: false };
+          return { shuffle: false, smart: false, queue: s.queue.filter((t) => !t.smart) };
         });
       },
 
@@ -260,7 +305,10 @@ export const useQueueStore = create<QueueStore>()(
 
         const newHistory = [...history];
         const prev       = newHistory.pop()!;
-        const newQueue   = current ? [current, ...queue] : [...queue];
+        // the song we stepped back from plays again next; a context song goes
+        // back after the hand-queued block, as it was before
+        const at         = (current as QueueEntry | null)?.queued ? 0 : queuedCount(queue);
+        const newQueue   = current ? [...queue.slice(0, at), current, ...queue.slice(at)] : [...queue];
 
         set({ queue: newQueue, history: newHistory });
         return prev;
@@ -298,8 +346,61 @@ export const useQueueStore = create<QueueStore>()(
         contextId:     s.contextId,
         contextUri:    s.contextUri,
         shuffle:       s.shuffle,
+        smart:         s.smart,
         repeat:        s.repeat,
       }),
     },
   ),
 );
+
+/* Smart Shuffle: Spotify mixes recommendations into a shuffled playlist (or
+   Liked Songs). Here one recommendation goes in after every three songs of
+   the context, flagged `smart` so the queue can mark them and turning it off
+   takes them out again. */
+
+export function smartShuffleAvailable(contextUri: string | null): boolean {
+  return !!contextUri && (contextUri.startsWith("spotify:playlist:") || contextUri === LIKED_SONGS_URI);
+}
+
+export function interleaveSmart(queue: QueueEntry[], recs: TrackItem[], every = 3): QueueEntry[] {
+  const lead = queue.slice(0, queuedCount(queue));
+  const rest = queue.slice(lead.length).filter((t) => !t.smart);
+  const have = new Set(rest.map((t) => t.id));
+  const picks = recs.filter((t) => !have.has(t.id));
+  const out: QueueEntry[] = [...lead];
+  let r = 0;
+  rest.forEach((t, i) => {
+    out.push(t);
+    if ((i + 1) % every === 0 && r < picks.length) out.push({ ...picks[r++], smart: true });
+  });
+  return out;
+}
+
+let smartFilling = false;
+export async function fillSmartShuffle(): Promise<void> {
+  if (smartFilling) return;
+  const st = useQueueStore.getState();
+  if (!st.smart) return;
+  smartFilling = true;
+  try {
+    const { getPlaylistRecommendations, getAutoplayTracks } = await import("../api/internal");
+    const ctx = st.contextUri ?? "";
+    const known = st.contextTracks.map((t) => t.id);
+    const wanted = Math.min(40, Math.max(6, Math.ceil(st.queue.length / 3)));
+    const recs = ctx.startsWith("spotify:playlist:")
+      ? await getPlaylistRecommendations(ctx.slice("spotify:playlist:".length), known.slice(0, 400), wanted)
+      : await getAutoplayTracks(ctx, known.slice(-50));
+    const now = useQueueStore.getState();
+    // the context changed or Smart Shuffle was turned off meanwhile
+    if (!now.smart || now.contextUri !== st.contextUri) return;
+    if (recs.length === 0) {
+      toast.error("Couldn't load Smart Shuffle recommendations");
+      return;
+    }
+    useQueueStore.setState({ queue: interleaveSmart(now.queue, recs) });
+  } catch {
+    toast.error("Couldn't load Smart Shuffle recommendations");
+  } finally {
+    smartFilling = false;
+  }
+}

@@ -1,19 +1,20 @@
-import { memo, useMemo } from "react";
+import { memo, useMemo, useState } from "react";
 import { coverUrl } from "../../lib/coverUrl";
 import { AnimatePresence, Reorder } from "framer-motion";
-import { X, GripVertical, Queue } from "@/lib/icons";
+import { X, GripVertical, Queue, Sparkles, ListPlus } from "@/lib/icons";
+import { SavedQueuesPanel } from "./SavedQueuesPanel";
 import { usePlayerStore } from "../../store/player.store";
-import { useQueueStore } from "../../store/queue.store";
+import { queuedCount, useQueueStore } from "../../store/queue.store";
 import { playTrack } from "../../api/playback";
 import { fmtMs } from "../../utils/fmt";
 import { meshGradient } from "../../lib/mesh";
 import type { TrackItem } from "../../types/spotify";
 import { Tooltip } from "../ui/Tooltip";
 import { EASE_DRAWER, EASE_OUT } from "../../lib/motion";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getRemoteQueue } from "../../api/connect";
-import { useJamStore } from "../../store/jam.store";
-import { jamSkipTo, uriToId } from "../../lib/jam";
+import { useJamStore, useNativeHost } from "../../store/jam.store";
+import { jamSkipTo, queuedBy, uriToId } from "../../lib/jam";
 import type { JamMember } from "../../api/social";
 
 const WIDTH = 272;
@@ -114,6 +115,11 @@ const QueueTrackRow = memo(function QueueTrackRow({
           {track.name}
         </p>
         <p className="t-caption" style={{ margin: 0, fontSize: 11, color: "rgba(255,255,255,0.5)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          {(track as { smart?: true }).smart && (
+            <span title="Smart Shuffle recommendation" style={{ display: "inline-flex", verticalAlign: "-1px", marginRight: 4, color: "var(--color-accent)" }}>
+              <Sparkles size={10} strokeWidth={2.4} aria-label="Smart Shuffle recommendation" />
+            </span>
+          )}
           {track.artists.map((a) => a.name).join(", ")}
         </p>
       </div>
@@ -184,6 +190,20 @@ const NowPlayingCard = memo(function NowPlayingCard({ track, isPlaying }: { trac
     </div>
   );
 });
+
+/* What the context playing is called, from whatever page already loaded it:
+   "Next from OK Computer". Null for the app's own lists (search, radio...). */
+function useContextName(contextId: string | null): string | null {
+  const qc = useQueryClient();
+  if (!contextId) return null;
+  if (contextId === "liked-songs" || contextId === "liked") return "Liked Songs";
+  const id = contextId.startsWith("artist-top-") ? contextId.slice("artist-top-".length) : contextId;
+  for (const kind of ["playlist", "album", "artist"]) {
+    const name = qc.getQueryData<{ name?: string }>([kind, id])?.name;
+    if (name) return name;
+  }
+  return null;
+}
 
 function SectionHead({ label, onClear }: { label: string; onClear?: () => void }) {
   return (
@@ -303,18 +323,21 @@ export function QueuePanel() {
   const isRemote        = usePlayerStore((s) => s.isRemotePlayback);
   const remoteName      = usePlayerStore((s) => s.activeDevice?.name ?? "device");
   const inJam           = useJamStore((s) => !!s.session);
+  // a native host's jam queue is the app's own, edited as usual
+  const nativeHost      = useNativeHost();
+  const members         = useJamStore((s) => (nativeHost ? s.session?.members : undefined));
 
   const queue        = useQueueStore((s) => s.queue);
   const history      = useQueueStore((s) => s.history);
   const removeAt     = useQueueStore((s) => s.removeAt);
   const setQueue     = useQueueStore((s) => s.setQueue);
-  const clearQueue   = useQueueStore((s) => s.clearQueue);
   const clearHistory = useQueueStore((s) => s.clearHistory);
+  const [savedOpen, setSavedOpen] = useState(false);
 
   // the same object can legitimately appear twice (older persisted queues,
   // previous() pushing the current track back). give the repeat its own key
   // rather than letting two rows collide.
-  const { keyed, keys } = useMemo(() => {
+  const { keyed } = useMemo(() => {
     const seen = new Map<number, number>();
     const keyedList = queue.map((track) => {
       const uid = entryUid(track);
@@ -322,12 +345,59 @@ export function QueuePanel() {
       seen.set(uid, n + 1);
       return { track, key: n === 0 ? `q${uid}` : `q${uid}-${n}` };
     });
-    return { keyed: keyedList, keys: keyedList.map((k) => k.key) };
+    return { keyed: keyedList };
   }, [queue]);
-  const onReorder = (order: string[]) => {
-    const byKey = new Map(keyed.map((k) => [k.key, k.track]));
-    setQueue(order.map((k) => byKey.get(k)!).filter(Boolean));
+  // songs queued by hand, then what the context plays: each its own section,
+  // each reordered within itself (a drag never moves a song between them)
+  const lead = queuedCount(queue);
+  const contextName = useContextName(useQueueStore((s) => s.contextId));
+  const byKey = useMemo(() => new Map(keyed.map((k) => [k.key, k.track])), [keyed]);
+  const onReorder = (order: string[], from: number) => {
+    const moved = order.map((k) => byKey.get(k)!).filter(Boolean);
+    const size = from === 0 ? lead : queue.length - lead;
+    setQueue([...queue.slice(0, from), ...moved, ...queue.slice(from + size)]);
   };
+
+  /* Drag to reorder: the row stays glued to the pointer (from where it was
+     grabbed) and its neighbours part live as it passes them. Reorder.Item
+     captures the pointer, so the drag keeps tracking when it leaves the row. */
+  const reorderGroup = (rows: { track: TrackItem; key: string }[], from: number) => (
+    <Reorder.Group
+      as="div"
+      axis="y"
+      values={rows.map((r) => r.key)}
+      onReorder={(order: string[]) => onReorder(order, from)}
+      style={{ padding: "0 4px" }}
+    >
+      <AnimatePresence initial={false}>
+        {rows.map(({ track, key }, i) => (
+          <Reorder.Item
+            as="div"
+            key={key}
+            value={key}
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: "auto" }}
+            exit={{ opacity: 0, height: 0, transition: { duration: 0.18, ease: EASE_DRAWER } }}
+            transition={{ duration: 0.2, ease: EASE_OUT }}
+            whileDrag={{
+              scale: 1.02,
+              boxShadow: "0 10px 26px rgba(0,0,0,0.45)",
+              backgroundColor: "rgba(40,40,46,0.96)",
+              zIndex: 30,
+            }}
+            style={{ position: "relative", borderRadius: 9 }}
+          >
+            <QueueTrackRow
+              track={track}
+              reorderable
+              onRemove={() => removeAt(from + i)}
+              addedBy={members?.find((m) => m.id === queuedBy(track)) ?? null}
+            />
+          </Reorder.Item>
+        ))}
+      </AnimatePresence>
+    </Reorder.Group>
+  );
 
   function playItem(track: TrackItem) {
     setCurrentTrack(track);
@@ -350,6 +420,20 @@ export function QueuePanel() {
         {/* header */}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "4px 12px 0 14px", height: 40, flexShrink: 0, borderBottom: "none" }}>
           <span style={{ fontSize: 14, fontWeight: 700, letterSpacing: "-0.01em", color: "var(--color-text-hi)" }}>{inJam ? "Jam queue" : "Queue"}</span>
+          <span style={{ flex: 1 }} />
+          {!inJam && !isRemote && (
+            <Tooltip label="Saved queues" side="bottom" align="end">
+              <button
+                onClick={() => setSavedOpen((v) => !v)}
+                aria-label="Saved queues"
+                aria-expanded={savedOpen}
+                className="btn-icon"
+                style={{ width: 26, height: 26, borderRadius: 7, marginRight: 4, color: savedOpen ? "var(--color-accent)" : undefined }}
+              >
+                <ListPlus size={14} strokeWidth={2.2} />
+              </button>
+            </Tooltip>
+          )}
           <Tooltip label="Close queue" side="bottom" align="end">
             <button
               onClick={toggleQueue}
@@ -363,6 +447,9 @@ export function QueuePanel() {
         </div>
 
         <div className="scroll-y" style={{ flex: 1, overflowY: "auto", overflowX: "hidden", paddingBottom: 12 }}>
+          <AnimatePresence initial={false}>
+            {savedOpen && !inJam && !isRemote && <SavedQueuesPanel key="saved" onClose={() => setSavedOpen(false)} />}
+          </AnimatePresence>
           {/* now playing */}
           <SectionHead label="Now playing" />
           {currentTrack
@@ -370,53 +457,33 @@ export function QueuePanel() {
             : <EmptyRow>Nothing playing</EmptyRow>}
 
           {/* next up */}
-          {inJam ? <JamQueue /> : isRemote ? <RemoteQueue deviceName={remoteName} /> : <>
-          <SectionHead label="Next up" onClear={queue.length > 0 ? clearQueue : undefined} />
+          {inJam && !nativeHost ? <JamQueue /> : isRemote ? <RemoteQueue deviceName={remoteName} /> : <>
           {queue.length === 0 ? (
-            <div className="t-caption" style={{ margin: "0 4px", padding: "16px 10px", borderRadius: 10, border: "1.5px dashed var(--color-glass-border)", background: "var(--color-glass)", display: "flex", alignItems: "center", gap: 9, fontSize: 12, color: "var(--color-text-dim)" }}>
-              <Queue size={14} strokeWidth={2} style={{ flexShrink: 0 }} />
-              <span>Nothing queued. Add a song with the ＋ on any track.</span>
-            </div>
+            <>
+              <SectionHead label="Next up" />
+              <div className="t-caption" style={{ margin: "0 4px", padding: "16px 10px", borderRadius: 10, border: "1.5px dashed var(--color-glass-border)", background: "var(--color-glass)", display: "flex", alignItems: "center", gap: 9, fontSize: 12, color: "var(--color-text-dim)" }}>
+                <Queue size={14} strokeWidth={2} style={{ flexShrink: 0 }} />
+                <span>Nothing queued. Add a song with the ＋ on any track.</span>
+              </div>
+            </>
           ) : (
-            /* Drag to reorder: the row stays glued to the pointer (from where
-               it was grabbed) and its neighbours part live as it passes them,
-               instead of the old HTML5 drag ghost that showed nothing until the
-               drop. Reorder.Item captures the pointer, so the drag keeps
-               tracking when it leaves the row. */
-            <Reorder.Group
-              as="div"
-              axis="y"
-              values={keys}
-              onReorder={onReorder}
-              style={{ padding: "0 4px" }}
-            >
-              <AnimatePresence initial={false}>
-                {keyed.map(({ track, key }, i) => (
-                  <Reorder.Item
-                    as="div"
-                    key={key}
-                    value={key}
-                    initial={{ opacity: 0, height: 0 }}
-                    animate={{ opacity: 1, height: "auto" }}
-                    exit={{ opacity: 0, height: 0, transition: { duration: 0.18, ease: EASE_DRAWER } }}
-                    transition={{ duration: 0.2, ease: EASE_OUT }}
-                    whileDrag={{
-                      scale: 1.02,
-                      boxShadow: "0 10px 26px rgba(0,0,0,0.45)",
-                      backgroundColor: "rgba(40,40,46,0.96)",
-                      zIndex: 30,
-                    }}
-                    style={{ position: "relative", borderRadius: 9 }}
-                  >
-                    <QueueTrackRow
-                      track={track}
-                      reorderable
-                      onRemove={() => removeAt(i)}
-                    />
-                  </Reorder.Item>
-                ))}
-              </AnimatePresence>
-            </Reorder.Group>
+            <>
+              {lead > 0 && (
+                <>
+                  <SectionHead label="Next in queue" onClear={() => setQueue(queue.slice(lead))} />
+                  {reorderGroup(keyed.slice(0, lead), 0)}
+                </>
+              )}
+              {queue.length > lead && (
+                <>
+                  <SectionHead
+                    label={contextName ? `Next from ${contextName}` : "Next up"}
+                    onClear={() => setQueue(queue.slice(0, lead))}
+                  />
+                  {reorderGroup(keyed.slice(lead), lead)}
+                </>
+              )}
+            </>
           )}
           </>}
 
