@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { errMsg } from "../lib/err";
+import { toast } from "../store/toast.store";
 
 export interface LastfmStatus {
   configured: boolean;       // api key + secret saved (no lsos)
@@ -26,10 +28,23 @@ export const lastfmDisconnect = (): Promise<void> =>
 export const lastfmClear = (): Promise<void> =>
   invoke("lastfm_clear");
 
+/* Scrobbling is fire-and-forget, but a session Last.fm no longer accepts
+   (revoked on last.fm, error 9) means every play is silently lost, so say so
+   once per run. Network blips stay quiet. */
+let warnedDeadSession = false;
+function reportScrobbleError(e: unknown): void {
+  const msg = errMsg(e);
+  console.warn("[last.fm]", msg);
+  if (!warnedDeadSession && /error (4|9|10|26):/.test(msg)) {
+    warnedDeadSession = true;
+    toast.error("Last.fm stopped accepting scrobbles. Reconnect it in Settings.");
+  }
+}
+
 export function lastfmNowPlaying(artist: string, track: string, album: string): void {
-  invoke("lastfm_now_playing", { artist, track, album }).catch(() => {});
+  invoke("lastfm_now_playing", { artist, track, album }).catch(reportScrobbleError);
 }
 
 export function lastfmScrobble(artist: string, track: string, album: string, timestamp: number): void {
-  invoke("lastfm_scrobble", { artist, track, album, timestamp }).catch(() => {});
+  invoke("lastfm_scrobble", { artist, track, album, timestamp }).catch(reportScrobbleError);
 }

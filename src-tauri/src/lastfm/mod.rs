@@ -231,3 +231,43 @@ pub async fn scrobble(artist: &str, track: &str, album: &str, timestamp: i64) ->
     call(&c.api_key, &c.secret, "track.scrobble", p, true).await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Against the live API with the key + secret saved in Settings:
+    /// `cargo test --lib lastfm::tests::live -- --ignored --nocapture`.
+    /// auth.getToken is a signed call, so this proves the key, the secret and
+    /// the signing; with a session saved it also checks the session is valid.
+    #[tokio::test]
+    #[ignore]
+    async fn live() {
+        let (Some(key), Some(secret)) = (keyring_get(ACC_KEY).unwrap(), keyring_get(ACC_SECRET).unwrap()) else {
+            panic!("no Last.fm API key/secret saved");
+        };
+        let json = call(&key, &secret, "auth.getToken", BTreeMap::new(), false).await.expect("auth.getToken");
+        let token = json["token"].as_str().expect("token").to_string();
+
+        // auth.getToken doesn't check the signature; auth.getSession does. An
+        // unauthorized token with a good signature is error 14, a bad
+        // signature is error 13
+        let mut p = BTreeMap::new();
+        p.insert("token".to_string(), token);
+        let good = call(&key, &secret, "auth.getSession", p.clone(), false).await.expect_err("token not authorized yet").to_string();
+        assert!(good.contains("error 14"), "{good}");
+        let bad = call(&key, "not-the-secret", "auth.getSession", p, false).await.expect_err("bad secret").to_string();
+        assert!(bad.contains("error 13"), "{bad}");
+        println!("key, secret and signing are valid ({good} / {bad})");
+
+        match keyring_get(ACC_SESSION).unwrap() {
+            Some(sk) => {
+                let mut p = BTreeMap::new();
+                p.insert("sk".to_string(), sk);
+                let json = call(&key, &secret, "user.getInfo", p, false).await.expect("session valid");
+                println!("session valid for {}", json["user"]["name"]);
+            }
+            None => println!("no session saved: connect Last.fm in Settings to test scrobbling"),
+        }
+    }
+}
