@@ -37,6 +37,9 @@ fn main() {
     if std::env::args().any(|a| a == "--connect-probe") {
         std::process::exit(spotify_lib::connect_probe());
     }
+    if std::env::args().any(|a| a == "--native-probe") {
+        std::process::exit(spotify_lib::native_probe());
+    }
     if std::env::args().any(|a| a == "--playback-probe") {
         std::process::exit(spotify_lib::playback_probe());
     }

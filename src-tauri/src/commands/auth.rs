@@ -189,6 +189,28 @@ pub struct LoginLinks {
     desktop: String,
 }
 
+/// What the native sign-in asks for: everything the app does, in one grant.
+const NATIVE_SCOPES: &str = "user-read-private user-read-email streaming user-read-playback-state user-modify-playback-state user-read-currently-playing app-remote-control user-library-read user-library-modify playlist-read-private playlist-read-collaborative playlist-modify-public playlist-modify-private user-follow-read user-follow-modify user-top-read user-read-recently-played user-read-playback-position";
+
+/// The native sign-in's one tab: Spotify's desktop client, everything the app
+/// does in one grant, the approval screen always shown (to pick the account).
+pub(crate) struct NativeTab {
+    pub url:      String,
+    pub verifier: String,
+    pub state:    String,
+    pub redirect: String,
+}
+
+pub(crate) fn native_tab() -> NativeTab {
+    let client_id = auth::PLAYBACK_CLIENT_ID;
+    let verifier = pkce::generate_verifier();
+    let challenge = pkce::derive_challenge(&verifier);
+    let state = gen_state();
+    let redirect = auth::redirect::login_redirect_uri(client_id, http::CALLBACK_PORT);
+    let url = build_auth_url(client_id, &challenge, &state, &redirect, NATIVE_SCOPES, true);
+    NativeTab { url, verifier, state, redirect }
+}
+
 #[tauri::command]
 pub async fn start_login(
     app: AppHandle,
@@ -199,6 +221,9 @@ pub async fn start_login(
         let s = app.state::<AppState>();
         (s.db.clone(), s.auth.clone())
     };
+    if crate::native::chosen(&db).await {
+        return start_native_login(app, on_links, open_browser).await;
+    }
 
     let epoch = auth::auth_epoch();
     let client_id = auth::get_active_client_id(&db).await;
@@ -291,6 +316,74 @@ pub async fn start_login(
     }
     auth::require_epoch(signed_in_epoch)?;
 
+    Ok(status)
+}
+
+/// The native engine's sign-in: ONE browser tab for
+/// Spotify's desktop client ("Spotify for Desktop"), PKCE, nothing to paste.
+/// That one grant is the app's only token: Spotify's own APIs answer the
+/// library and pages (`native::webapi`), the access point hands over audio
+/// keys, and librespot can still use it should the listener switch back.
+async fn start_native_login(
+    app: AppHandle,
+    on_links: tauri::ipc::Channel<LoginLinks>,
+    open_browser: bool,
+) -> Result<auth::AuthStatus, AppError> {
+    let (db, auth) = {
+        let s = app.state::<AppState>();
+        (s.db.clone(), s.auth.clone())
+    };
+    let epoch = auth::auth_epoch();
+    let previous_user = auth::get_setting_value(&db, "spotify_user_id")
+        .await
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty());
+
+    let client_id = auth::PLAYBACK_CLIENT_ID;
+    let NativeTab { url: auth_url, verifier, state: state_token, redirect } = native_tab();
+    let listener = http::open_redirect(http::CALLBACK_PORT).await?;
+    eprintln!("[auth] starting native sign-in (one tab, desktop client)");
+    // the same link twice: the sign-in screen shows one tab when both match
+    on_links
+        .send(LoginLinks { ncspot: auth_url.clone(), desktop: auth_url.clone() })
+        .map_err(|e| AppError::Auth(format!("Could not show the sign-in link: {e}")))?;
+    if open_browser {
+        if let Err(e) = self::open_browser(&app, &auth_url) {
+            eprintln!("[auth] browser launch failed; the link stays available: {e}");
+        }
+    }
+
+    let code = listener.wait(&state_token).await?;
+    let _cleanup = auth::account_cleanup().await;
+    auth::require_epoch(epoch)?;
+    let mut status = auth::complete_login(client_id, &code, &verifier, &redirect, &db, &auth, epoch).await?;
+    let mut signed_in_epoch = epoch.wrapping_add(1);
+
+    if crate::apple::is_active() {
+        crate::accounts::switch(&app, crate::accounts::Provider::Spotify).await?;
+        signed_in_epoch = auth::auth_epoch();
+        status.provider = "spotify".into();
+    }
+    let switched = previous_user != status.user_id || status.user_id.is_none();
+    if switched {
+        eprintln!("[auth] account changed ({previous_user:?} -> {:?}); clearing previous account data", status.user_id);
+        purge_account_data(&app, Purge::PreviousAccount).await;
+    }
+    // The same token is a desktop-client grant, which is all librespot needs
+    // too: switching the player back to librespot asks for nothing more.
+    {
+        let _commit = auth::session_commit().await;
+        auth::require_epoch(signed_in_epoch)?;
+        if let Some(token) = auth.read().await.access_token.clone() {
+            auth::upsert_setting(&db, "spotify_playback_token", &token).await?;
+        }
+    }
+    // the previous account's access point and Connect device go, and this
+    // account's device comes up if it is wanted
+    crate::native::reset().await;
+    auth::require_epoch(signed_in_epoch)?;
+    crate::native::connect::apply(&app).await;
     Ok(status)
 }
 
@@ -432,6 +525,9 @@ pub(crate) async fn tear_down_playback(app: &AppHandle) {
         yt.stop();
     }
 
+    // the native engine's Connect device and access point go with it
+    crate::native::reset().await;
+
     let _ = media_tx.try_send(crate::media_controls::MediaMsg::Stopped);
 }
 
@@ -458,13 +554,20 @@ async fn wipe_dir(path: PathBuf) {
 /// hard-coded list silently missed every table added since it was written, and
 /// one `DELETE` against a table that did not exist yet aborted the whole logout
 /// with the account still on screen.
-async fn purge_tables(db: &sqlx::SqlitePool) {
+///
+/// `pins` only goes on a full sign-out. Its rows are keyed by account, and this
+/// purge also runs whenever a sign-in cannot match the previous user (a session
+/// that dropped and was signed back into, say), which used to empty the sidebar.
+async fn purge_tables(db: &sqlx::SqlitePool, scope: Purge) {
+    let keep_pins = scope == Purge::PreviousAccount;
     let tables: Vec<(String,)> = sqlx::query_as(
         "SELECT name FROM sqlite_master
           WHERE type = 'table'
             AND name NOT LIKE 'sqlite_%'
-            AND name NOT IN ('settings', '_sqlx_migrations')",
+            AND name NOT IN ('settings', '_sqlx_migrations')
+            AND NOT (? AND name = 'pins')",
     )
+    .bind(keep_pins)
     .fetch_all(db)
     .await
     .unwrap_or_else(|e| {
@@ -550,7 +653,7 @@ async fn purge_account_data(app: &AppHandle, scope: Purge) {
     }
 
     // 5. cached catalogue, library and history rows
-    purge_tables(&db).await;
+    purge_tables(&db, scope).await;
 
     // 6. account-scoped settings
     for key in auth::ACCOUNT_SETTING_KEYS {
@@ -613,6 +716,7 @@ async fn sign_out_hidden(app: &AppHandle, provider: crate::accounts::Provider) {
             }
             let auth_state = app.state::<AppState>().auth.clone();
             *auth_state.write().await = crate::state::AuthState::default();
+            crate::native::webapi::set_active(false);
             if let Err(e) = token::clear_tokens() {
                 eprintln!("[logout] could not clear stored tokens: {e}");
             }
@@ -663,6 +767,7 @@ async fn sign_out_everything(app: &AppHandle) -> Result<(), AppError> {
         };
         *auth_state.write().await = crate::state::AuthState::default();
     }
+    crate::native::webapi::set_active(false);
 
     if let Err(e) = token::clear_tokens() {
         // A keyring that refuses to delete must not abort the sign-out; the
@@ -831,4 +936,34 @@ pub async fn switch_provider(app: AppHandle, provider: String) -> Result<auth::A
         .ok_or_else(|| AppError::InvalidInput(format!("unknown service {provider:?}")))?;
     crate::accounts::switch(&app, target).await?;
     get_auth_status(app).await
+}
+
+#[cfg(test)]
+mod purge_tests {
+    use super::*;
+
+    async fn count(pool: &sqlx::SqlitePool, table: &str) -> i64 {
+        let (n,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM {table}")).fetch_one(pool).await.unwrap();
+        n
+    }
+
+    #[sqlx::test]
+    async fn a_re_sign_in_keeps_pins_and_a_sign_out_clears_them(pool: sqlx::SqlitePool) {
+        let pin = crate::db::repos::pins::Pin {
+            id: "spotify:playlist:p1".into(),
+            kind: "playlist".into(),
+            name: "p1".into(),
+            image_url: None,
+        };
+        crate::db::repos::pins::upsert(&pool, "spotify:u", &pin).await.unwrap();
+        sqlx::query("INSERT INTO settings (key, value, updated_at) VALUES ('k', 'v', 0)").execute(&pool).await.unwrap();
+
+        purge_tables(&pool, Purge::PreviousAccount).await;
+        assert_eq!(count(&pool, "pins").await, 1, "a sign-in that can't match the previous user keeps pins");
+        assert_eq!(count(&pool, "settings").await, 1);
+
+        purge_tables(&pool, Purge::Everything).await;
+        assert_eq!(count(&pool, "pins").await, 0, "signing out of the last account clears them");
+        assert_eq!(count(&pool, "settings").await, 1);
+    }
 }

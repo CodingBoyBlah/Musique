@@ -36,6 +36,8 @@ export interface JamSession {
   members: JamMember[];
   // guests can only add songs; playing and skipping stays with the host
   queue_only_mode: boolean;
+  /** guests may change the volume on the host's device */
+  volume_control?: boolean;
   // a guest's commands go to the jam (jamCommand), not their own player
   redirect_commands: boolean;
   host_device_id: string | null;
@@ -62,6 +64,8 @@ export const leaveJam = (sessionId: string, isHost: boolean): Promise<void> =>
   invoke("leave_jam", { sessionId, isHost });
 export const setJamQueueOnly = (enabled: boolean): Promise<JamSession | null> =>
   invoke("set_jam_queue_only", { enabled });
+export const setJamVolumeControl = (enabled: boolean): Promise<JamSession | null> =>
+  invoke("set_jam_volume_control", { enabled });
 export const kickJamMember = (sessionId: string, memberId: string): Promise<void> =>
   invoke("kick_jam_member", { sessionId, memberId });
 

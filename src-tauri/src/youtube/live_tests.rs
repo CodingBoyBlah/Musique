@@ -8,7 +8,7 @@
 //     cargo test --lib youtube::live -- --ignored --nocapture
 //
 // Treat a failure here as "YouTube changed something", not "the code is
-// broken", and start by re-running the probes in findings.md.
+// broken", and start by re-running these probes.
 
 use super::*;
 use crate::youtube::{matching::TrackQuery, search};

@@ -6,7 +6,7 @@
 // 249/250/251) is the better codec at these bitrates and YouTube always offers
 // it, but `symphonia-codec-opus` is an unimplemented stub and every real Opus
 // decoder is a C binding - so Opus stays out until someone decides that
-// dependency is worth it. Tracked in task_plan.md.
+// dependency is worth it.
 
 use serde::{Deserialize, Serialize};
 

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { useQueryClient } from "@tanstack/react-query";
 import { Users, Link2, ArrowRight, X } from "@/lib/icons";
-import { joinJam, kickJamMember, leaveJam, setJamQueueOnly, startJam, type JamMember, type JamSession } from "../../api/social";
+import { joinJam, kickJamMember, leaveJam, setJamQueueOnly, setJamVolumeControl, startJam, type JamMember, type JamSession } from "../../api/social";
 import { CoverArt } from "../ui/CoverArt";
 import { Tooltip } from "../ui/Tooltip";
 import { toast } from "../../store/toast.store";
@@ -74,9 +74,10 @@ export function JamCard() {
   const qc = useQueryClient();
   const jam = useJamStore((s) => s.session);
   const { data: backend } = usePlaybackBackend();
-  // jams stream through the built-in spotify player (spirc). neither youtube
-  // nor soloist, a separate program, can carry one
-  const spotifyAudio = !backend || backend.active === "spotify";
+  // jams stream through a spotify connect player: librespot's spirc, or the
+  // native engine's device. neither youtube nor soloist, a separate program,
+  // can carry one
+  const spotifyAudio = !backend || backend.active === "spotify" || backend.active === "native";
 
   const [busy, setBusy] = useState(false);
   const [joining, setJoining] = useState(false);
@@ -188,6 +189,21 @@ export function JamCard() {
                   Guests can play and skip songs
                 </label>
               )}
+              {jam.is_host && (
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--color-text)", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={!!jam.volume_control}
+                    disabled={busy}
+                    onChange={(e) =>
+                      run(() => setJamVolumeControl(e.target.checked), "Couldn't change the Jam").then((next) => {
+                        if (next) adopt(next);
+                      })
+                    }
+                  />
+                  Guests can change the volume
+                </label>
+              )}
               {!jam.is_host && jam.queue_only_mode && (
                 <div className="t-caption" style={{ fontSize: 11.5, color: "var(--color-text-dim)" }}>
                   You can add songs. {host?.name ?? "The host"} controls what plays.
@@ -216,9 +232,13 @@ export function JamCard() {
             disabled={busy}
             onClick={() =>
               run(async () => {
-                await leaveJam(jam.session_id, jam.is_host);
-                await leftJam(jam.is_host);
-                qc.setQueryData(["jam"], null);
+                // out here even if spotify couldn't be told: never stuck in a jam
+                try {
+                  await leaveJam(jam.session_id, jam.is_host);
+                } finally {
+                  await leftJam(jam.is_host);
+                  qc.setQueryData(["jam"], null);
+                }
               }, jam.is_host ? "Couldn't end the Jam" : "Couldn't leave the Jam")
             }
             style={{ height: 30, fontSize: 12.5 }}

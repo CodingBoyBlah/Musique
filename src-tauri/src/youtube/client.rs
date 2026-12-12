@@ -13,8 +13,7 @@
 // Anonymous WEB_REMIX player calls return UNPLAYABLE anyway, so there is
 // nothing to gain from that path for a logged-out extraction.
 //
-// See findings.md "Free-Account Playback via YouTube Music" for the live probe
-// results these profiles were chosen from.
+// These profiles were picked from live probes; `live_tests.rs` re-runs them.
 
 /// An InnerTube client identity. Field names map 1:1 onto the `context.client`
 /// object InnerTube expects.

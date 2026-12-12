@@ -3,8 +3,7 @@
 // The one rule here is: **never issue an unbounded GET**.
 //
 // YouTube applies its `n`-parameter throttle to requests that ask for the whole
-// file. Measured against a 3,449,447-byte track (findings.md has the full
-// table): an unbounded GET returned HTTP 200 and delivered 966,656 bytes in 30
+// file. Measured against a 3,449,447-byte track: an unbounded GET returned HTTP 200 and delivered 966,656 bytes in 30
 // seconds - roughly 0.25x realtime, i.e. unusable. The same URL served with
 // `Range` headers returned HTTP 206 and the full file at line speed, including
 // ranges past the 1 MiB boundary where the throttle normally bites.
@@ -21,7 +20,7 @@ use crate::{errors::AppError, http};
 
 use super::player::ExtractedStream;
 
-/// Bytes per ranged request. 1 MiB was the chunk size measured in findings.md:
+/// Bytes per ranged request. 1 MiB was the chunk size measured in the probes:
 /// large enough that per-request overhead is noise, small enough to stay well
 /// inside the throttle's tolerance and to let the first chunk arrive quickly.
 const CHUNK_SIZE: u64 = 1024 * 1024;
@@ -58,8 +57,7 @@ fn compute_ranges(total: u64, chunk_size: u64) -> Vec<(u64, u64)> {
 /// whole track rather than streaming it is a deliberate simplification: at
 /// ~3-4 MB per track the memory cost is trivial next to the WebView, and it
 /// makes seeking free and exact instead of requiring range bookkeeping in the
-/// decoder. Progressive start-on-first-chunk is a later optimisation and is
-/// tracked in task_plan.md.
+/// decoder. Progressive start-on-first-chunk is a later optimisation.
 pub async fn download(stream: &ExtractedStream) -> Result<Vec<u8>, AppError> {
     let total = stream.format.content_length.ok_or_else(|| {
         // Without contentLength we cannot bound the ranges, and an unbounded

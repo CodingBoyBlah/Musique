@@ -114,6 +114,15 @@ pub async fn put(pool: &SqlitePool, uri: &str, kind: &str, payload: &[u8]) {
     .await;
 }
 
+/// forget one cached entry (after an edit made it wrong)
+pub async fn remove(pool: &SqlitePool, uri: &str, kind: &str) {
+    let _ = sqlx::query("DELETE FROM extension_cache WHERE entity_uri = ? AND kind = ?")
+        .bind(uri)
+        .bind(kind)
+        .execute(pool)
+        .await;
+}
+
 /// batched put in a single transaction
 pub async fn put_batch(
     pool: &SqlitePool,

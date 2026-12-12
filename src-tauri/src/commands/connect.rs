@@ -73,8 +73,12 @@ async fn connect_route(
     flag: bool,
     repeat: &str,
 ) -> Result<(), AppError> {
-    let session = crate::internal::spclient::session(app).await?;
     let body = crate::sonos::command_body(action, play, position_ms, flag, repeat);
+    // the native engine has no librespot session; its bearer sends the same command
+    if crate::native::webapi::active() {
+        return crate::native::connect::command_to(&tok(app).await?, to, &body).await;
+    }
+    let session = crate::internal::spclient::session(app).await?;
     crate::sonos::command(&session, to, &body).await
 }
 
@@ -265,6 +269,25 @@ async fn playback_state(app: &AppHandle) -> Result<Option<RemotePlaybackState>, 
     let token = tok(app).await?;
     let url = format!("{BASE}/me/player");
 
+    // a native sign-in reads the Connect cluster instead (the Web API refuses it)
+    if crate::native::webapi::active() {
+        let v: serde_json::Value = crate::spotify::spotify_get(&token, &url).await?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        let raw: RawPlaybackResponse =
+            serde_json::from_value(v).map_err(|e| AppError::Network(format!("decode playback state: {e}")))?;
+        return Ok(raw.device.map(|device| RemotePlaybackState {
+            device,
+            is_playing: raw.is_playing.unwrap_or(false),
+            progress_ms: raw.progress_ms,
+            timestamp: raw.timestamp,
+            shuffle_state: raw.shuffle_state.unwrap_or(false),
+            repeat_state: raw.repeat_state.unwrap_or_else(|| "off".to_string()),
+            track: raw.item.and_then(item_from_value),
+        }));
+    }
+
     let resp = client()
         .get(&url)
         .bearer_auth(&token)
@@ -372,6 +395,9 @@ async fn web_transfer(app: &AppHandle, device_id: &str, play: bool) -> Result<()
 
 /// A transfer over Spotify Connect, for a device the Web API may not move to.
 async fn connect_transfer(app: &AppHandle, device_id: &str, play: bool) -> Result<(), AppError> {
+    if crate::native::webapi::active() {
+        return crate::native::connect::transfer_to(&tok(app).await?, device_id, play).await;
+    }
     let session = crate::internal::spclient::session(app).await?;
     LAN.connect.transfer(&session, device_id).await?;
     if !play {
@@ -420,6 +446,19 @@ async fn web_play_track(
     }
     if let Some(pos) = position_ms {
         body["position_ms"] = serde_json::json!(pos);
+    }
+
+    if crate::native::webapi::active() {
+        let put = reqwest::Method::PUT;
+        if crate::spotify::spotify_write_json(&token, put.clone(), &url, body.clone()).await.is_err() {
+            // an idle device: wake it by moving playback there, then retry
+            crate::native::connect::transfer_to(&token, &device_id, true).await?;
+            if track_id.is_some() || position_ms.is_some() {
+                tokio::time::sleep(tokio::time::Duration::from_millis(350)).await;
+                crate::spotify::spotify_write_json(&token, put, &url, body).await?;
+            }
+        }
+        return Ok(());
     }
 
     let client = client();

@@ -1084,12 +1084,14 @@ pub async fn create_inner(
     let cache_bytes = cache_limit_mb.saturating_mul(1024 * 1024);
     eprintln!("[playback] configured cache limit = {cache_limit_mb} MB");
 
+    // "Keep played tracks" off: no audio cache at all, every play streams
+    let keep_tracks = crate::commands::storage::keep_played_tracks(&pool).await;
     let open_cache = || {
         Cache::new(
             Some(&creds_dir),
             Some(&vol_dir),
-            Some(&cache_dir),
-            Some(cache_bytes),
+            keep_tracks.then_some(&cache_dir),
+            keep_tracks.then_some(cache_bytes),
         ).ok()
     };
 

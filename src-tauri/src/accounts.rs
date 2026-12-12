@@ -191,7 +191,7 @@ async fn library_tables(conn: &mut sqlx::SqliteConnection, schema: &str) -> Resu
         "SELECT name FROM \"{schema}\".sqlite_master
           WHERE type = 'table'
             AND name NOT LIKE 'sqlite_%'
-            AND name NOT IN ('settings', '_sqlx_migrations', 'library_settings')"
+            AND name NOT IN ('settings', '_sqlx_migrations', 'library_settings', 'pins')"
     );
     let rows: Vec<(String,)> = sqlx::query_as(&sql).persistent(false).fetch_all(&mut *conn).await?;
     Ok(rows.into_iter().map(|(name,)| name).collect())
@@ -394,6 +394,7 @@ mod tests {
             "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)",
             "CREATE TABLE playlists (id TEXT PRIMARY KEY, name TEXT NOT NULL)",
             "CREATE TABLE playlist_tracks (playlist_id TEXT NOT NULL REFERENCES playlists(id), track TEXT NOT NULL)",
+            "CREATE TABLE pins (owner TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (owner, id))",
         ] {
             sqlx::query(sql).execute(&pool).await.unwrap();
         }
@@ -429,6 +430,7 @@ mod tests {
         let apple = dir.join("library-apple.db");
 
         sqlx::query("INSERT INTO playlists VALUES ('s1', 'Spotify mix')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO pins VALUES ('spotify:u', 's1'), ('apple:v', 'a1')").execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO playlist_tracks VALUES ('s1', 't1')").execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO settings VALUES ('library_last_synced', '111', 0), ('volume', '50', 0)")
             .execute(&pool)
@@ -459,6 +461,10 @@ mod tests {
         swap_library(&pool, &spotify, &apple, Provider::Apple).await.unwrap();
         assert_eq!(names(&pool).await, vec!["Apple mix"]);
         assert_eq!(setting(&pool, "library_last_synced").await.as_deref(), Some("222"));
+
+        // pins are keyed by account and never travel with the library
+        let pins: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM pins").fetch_one(&pool).await.unwrap();
+        assert_eq!(pins.0, 2);
 
         pool.close().await;
         let _ = std::fs::remove_dir_all(&dir);
