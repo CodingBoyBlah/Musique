@@ -42,7 +42,7 @@ import { gpuLayer, zTransform, EASE_OUT } from "../lib/motion";
 import { useReflowPulse } from "../hooks/useReflowPulse";
 import type { TrackItem, ArtistItem } from "../types/spotify";
 import type { TimeRange } from "../types/library";
-import { HomeFeedShelves, useHomeFeed } from "../components/ui/HomeFeedShelves";
+import { HomeFeedShelves, HomeChips, YourMixes, useHomeFeed } from "../components/ui/HomeFeedShelves";
 import type { HomeItem } from "../api/internal";
 import { TILE_PAD, TILE_BLEED } from "../lib/layout";
 import { flipChildren, useRailPin } from "../lib/railFlip";
@@ -269,11 +269,19 @@ const QuickActionCard = memo(function QuickActionCard({
     navigate(item.to);
   }
 
-  /* the whole card is a mouse target, but the play button inside it is the one
-  real control - so there is no role=button wrapping a <button>. keyboard users
-  tab straight to the play button, and focusing it lights the card up the same
-  way hovering does. */
+  /* a card click opens the item's page; the play button inside it plays
+  (it stops propagation). tracks have no page of their own, so they still play
+  on click. keyboard: Enter on the card opens, the play button is its own tab
+  stop, and focusing either lights the card up the same way hovering does. */
   const lit = hover || focused;
+  const opensPage = item.type !== "track";
+  function handleOpen() {
+    if (!opensPage) {
+      handlePlay();
+      return;
+    }
+    navigate(item.to);
+  }
   function warmTarget() {
     if (item.playlistId) prefetchPlaylist(qc, item.playlistId);
     else if (item.albumId) prefetchAlbum(qc, item.albumId);
@@ -295,7 +303,17 @@ const QuickActionCard = memo(function QuickActionCard({
         y: { duration: 0.28, delay: index * 0.035, ease: EASE_OUT },
         layout: REFLOW,
       }}
-      onClick={() => handlePlay()}
+      onClick={handleOpen}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || (e.key === " " && !opensPage)) {
+          e.preventDefault();
+          handleOpen();
+        }
+      }}
+      role={opensPage ? "link" : "button"}
+      tabIndex={0}
+      aria-label={opensPage ? `Open ${item.title}` : `Play ${item.title}`}
       onMouseEnter={() => { setHover(true); scheduleHoverPrefetch(warmTarget); }}
       onMouseLeave={() => { setHover(false); cancelHoverPrefetch(); }}
       onFocus={() => { setFocused(true); warmTarget(); }}
@@ -964,6 +982,8 @@ const TITLE_STYLE: React.CSSProperties = {
 export default function Home() {
   useReflowPulse();
   const { loggedIn, isLoading } = useAuth();
+  // a home filter chip (Music, Podcasts...): Spotify's feed filtered to it
+  const [facet, setFacet] = useState("");
 
   if (isLoading) {
     return (
@@ -977,9 +997,8 @@ export default function Home() {
   if (!loggedIn) {
     return (
       <SignInPrompt
-        heading="Welcome to Musique"
-        title="Sign in to start listening"
-        description="Connect Spotify or Apple Music to listen to your music, playlists, and recommendations."
+        title="Welcome to Musique"
+        description="Sign in with Spotify or Apple Music to see your library, playlists and mixes here."
       />
     );
   }
@@ -992,17 +1011,27 @@ export default function Home() {
         transition={{ layout: REFLOW }}
       >
         <h1 style={TITLE_STYLE}>Home</h1>
+        <div style={{ marginTop: 14 }}>
+          <HomeChips facet={facet} onChange={setFacet} />
+        </div>
       </motion.div>
 
-      {/* speed dial */}
-      <QuickActionsShelf />
+      {facet ? (
+        <HomeFeedShelves facet={facet} />
+      ) : (
+        <>
+          {/* speed dial */}
+          <QuickActionsShelf />
 
-      <HomeFeedShelves />
-      <MadeForYou />
-      <RecentlyPlayed />
-      <TopTracks />
-      <TopArtists />
-      <NewReleases />
+          <YourMixes />
+          <HomeFeedShelves />
+          <MadeForYou />
+          <RecentlyPlayed />
+          <TopTracks />
+          <TopArtists />
+          <NewReleases />
+        </>
+      )}
     </div>
   );
 }

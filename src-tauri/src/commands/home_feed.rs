@@ -50,6 +50,43 @@ pub struct HomeFeed {
     /// cached before this field existed readable.
     #[serde(default)]
     pub shortcuts: Vec<HomeItem>,
+    /// the filter chips over the feed (Music, Podcasts...), each a `facet`
+    #[serde(default)]
+    pub chips: Vec<HomeChip>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HomeChip {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub sub_chips: Vec<HomeChip>,
+}
+
+fn valid_facet(f: &str) -> bool {
+    f.len() <= 64 && f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn label_of(v: Option<&Value>) -> Option<String> {
+    let v = v?;
+    v.as_str()
+        .or_else(|| get_str(v, &["transformedLabel"]))
+        .or_else(|| get_str(v, &["text"]))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn chip_from(v: &Value) -> Option<HomeChip> {
+    let id = get_str(v, &["id"])?.trim();
+    // the seasonal Wrapped chip opens a story, not a filter
+    if id.is_empty() || id == "wrapped-chip" || !valid_facet(id) {
+        return None;
+    }
+    Some(HomeChip {
+        id: id.to_string(),
+        label: label_of(v.get("label"))?,
+        sub_chips: v.get("subChips").and_then(Value::as_array).map(|c| c.iter().filter_map(chip_from).collect()).unwrap_or_default(),
+    })
 }
 
 /// first artwork url anywhere in the usual spots
@@ -188,22 +225,32 @@ pub(crate) fn feed_from(data: &Value) -> HomeFeed {
                 .collect()
         })
         .unwrap_or_default();
-    HomeFeed { greeting, sections, shortcuts }
+    let chips = get(data, &["home", "homeChips"])
+        .and_then(Value::as_array)
+        .map(|c| c.iter().filter_map(chip_from).collect())
+        .unwrap_or_default();
+    HomeFeed { greeting, sections, shortcuts, chips }
 }
 
 /// the home feed. the stored copy answers at once; one older than half an hour
 /// is refetched behind it and the page updated when it lands
 #[tauri::command]
-pub async fn get_home_feed(app: AppHandle, time_zone: Option<String>) -> Result<HomeFeed, AppError> {
+pub async fn get_home_feed(app: AppHandle, time_zone: Option<String>, facet: Option<String>) -> Result<HomeFeed, AppError> {
     if crate::apple::is_active() {
         return crate::apple::api::home_feed().await;
     }
     let pool = app.state::<AppState>().db.clone();
     let user = spclient::account_username(&app).await.unwrap_or_else(|_| "me".into());
+    let facet = facet.filter(|f| !f.is_empty() && valid_facet(f)).unwrap_or_default();
     let key = format!("spotify:user:{user}");
-    let query_key = json!(["library", "home-feed"]);
+    // the unfiltered feed keeps its key; a filtered one is cached on its own
+    let (kind, query_key) = if facet.is_empty() {
+        ("home-feed".to_string(), json!(["library", "home-feed"]))
+    } else {
+        (format!("home-feed:{facet}"), json!(["library", "home-feed", facet]))
+    };
     let handle = app.clone();
-    cache::swr_json(&app, &pool, &key, "home-feed", 30 * 60_000, query_key, move || async move {
+    cache::swr_json(&app, &pool, &key, &kind, 30 * 60_000, query_key, move || async move {
         let app = handle;
         let data = pathfinder::query(
             &app,
@@ -212,7 +259,7 @@ pub async fn get_home_feed(app: AppHandle, time_zone: Option<String>) -> Result<
                 "homeEndUserIntegration": "INTEGRATION_WEB_PLAYER",
                 "timeZone": time_zone.unwrap_or_else(|| "UTC".into()),
                 "sp_t": "",
-                "facet": "",
+                "facet": facet,
                 "sectionItemsLimit": 12,
                 "includeEpisodeContentRatingsV2": false,
             }),
@@ -225,6 +272,55 @@ pub async fn get_home_feed(app: AppHandle, time_zone: Option<String>) -> Result<
         Ok(feed)
     })
     .await
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HomeSectionPage {
+    pub section: HomeSection,
+    pub next_offset: Option<u64>,
+}
+
+/// one home shelf's "See all" (pathfinder `homeSection`), 30 at a time
+#[tauri::command]
+pub async fn get_home_section(app: AppHandle, uri: String, offset: Option<u32>, time_zone: Option<String>) -> Result<HomeSectionPage, AppError> {
+    if crate::apple::is_active() {
+        return Err(AppError::NotFound("See all is Spotify's".into()));
+    }
+    let ok = uri
+        .strip_prefix("spotify:section:")
+        .is_some_and(|id| !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if !ok {
+        return Err(AppError::InvalidInput("not a home shelf".into()));
+    }
+    let data = pathfinder::query(
+        &app,
+        "homeSection",
+        json!({
+            "includeHomeChapterVideoCards": false,
+            "uri": uri,
+            "homeEndUserIntegration": "INTEGRATION_WEB_PLAYER",
+            "timeZone": time_zone.unwrap_or_else(|| "UTC".into()),
+            "sp_t": "",
+            "sectionItemsOffset": offset.unwrap_or(0).min(10_000),
+            "sectionItemsLimit": 30,
+            "includeEpisodeContentRatingsV2": false,
+        }),
+    )
+    .await?;
+    section_page_from(&uri, &data).ok_or_else(|| AppError::NotFound("This shelf isn't available".into()))
+}
+
+pub(crate) fn section_page_from(uri: &str, data: &Value) -> Option<HomeSectionPage> {
+    let s = get(data, &["homeSections", "sections", "0"])?;
+    let title = label_of(get(s, &["data", "title"])).unwrap_or_default();
+    let items = get(s, &["sectionItems", "items"])
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(item_from).collect())
+        .unwrap_or_default();
+    Some(HomeSectionPage {
+        section: HomeSection { id: uri.to_string(), title, items },
+        next_offset: get(s, &["sectionItems", "pagingInfo", "nextOffset"]).and_then(Value::as_u64).filter(|n| *n > 0),
+    })
 }
 
 #[cfg(test)]
@@ -284,5 +380,26 @@ mod tests {
         assert_eq!(feed.shortcuts[1].kind, "your-episodes");
         assert_eq!(feed.shortcuts[2].show_id.as_deref(), Some("sh1"));
         assert_eq!(feed.shortcuts[3].name, "Road Trip");
+    }
+
+    #[test]
+    fn reads_chips_and_a_see_all_page() {
+        let data = json!({"home": {"homeChips": [
+            {"id": "music-chip", "label": {"transformedLabel": "Music"},
+             "subChips": [{"id": "music-following-chip", "label": {"transformedLabel": "Following"}}]},
+            {"id": "wrapped-chip", "label": {"transformedLabel": "Wrapped"}},
+            {"id": "podcasts-chip", "label": {"transformedLabel": "Podcasts"}}
+        ]}});
+        let feed = feed_from(&data);
+        assert_eq!(feed.chips.len(), 2);
+        assert_eq!(feed.chips[0].sub_chips[0].id, "music-following-chip");
+
+        let page = json!({"homeSections": {"sections": [{"data": {"title": {"transformedLabel": "Jump back in"}},
+            "sectionItems": {"pagingInfo": {"nextOffset": 30}, "items": [
+                {"uri": "spotify:album:a", "content": {"data": {"uri": "spotify:album:a", "name": "A"}}}]}}]}});
+        let p = section_page_from("spotify:section:x", &page).unwrap();
+        assert_eq!(p.section.title, "Jump back in");
+        assert_eq!(p.section.items.len(), 1);
+        assert_eq!(p.next_offset, Some(30));
     }
 }

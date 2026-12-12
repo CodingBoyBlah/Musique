@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { motion, AnimatePresence } from "framer-motion";
-import { Search, Play, X, ChevronRight } from "@/lib/icons";
+import { Search, Play, X, ChevronRight, Clock, Sparkles } from "@/lib/icons";
+import { useIsApple } from "../../hooks/useProvider";
+import { useRecentSearches, recentKey, type RecentSearch } from "../../store/recentSearches.store";
 import { useSearch } from "../../hooks/useSearch";
 import { cancelHoverPrefetch, prefetchAlbum, prefetchArtist, prefetchPlaylist, prefetchShow, preloadRoute, scheduleHoverPrefetch } from "../../lib/prefetch";
 import { usePlayerStore } from "../../store/player.store";
@@ -122,6 +124,13 @@ export function TopSearch() {
 
   const hasQuery = query.trim().length > 0;
   const open = focused && hasQuery && !onSearchPage;
+  const recents = useRecentSearches((s) => s.items);
+  // an empty, focused field lists what you searched for and opened before
+  // (Spotify only: Browse is Spotify's genres and moods)
+  const isAppleAccount = useIsApple();
+  const showRecents = focused && !hasQuery && !onSearchPage && (recents.length > 0 || !isAppleAccount);
+  // the rows of that dropdown: each recent, then "Browse all"
+  const recentRows = recents.length + (isAppleAccount ? 0 : 1);
   const { data, isLoading, isPlaceholderData } = useSearch(onSearchPage ? "" : debouncedQuery);
   const settled = debouncedQuery === query.trim() && !isLoading && !isPlaceholderData;
 
@@ -140,6 +149,7 @@ export function TopSearch() {
   function openResults() {
     const q = query.trim();
     if (!q) return;
+    useRecentSearches.getState().add({ kind: "query", query: q });
     pushedRef.current = q;
     navigate(`/search?q=${encodeURIComponent(q)}`, { replace: onSearchPage });
     inputRef.current?.blur();
@@ -152,6 +162,11 @@ export function TopSearch() {
       openResults();
       return;
     }
+    useRecentSearches.getState().add({ kind: "result", result: item });
+    openRanked(item);
+  }
+
+  function openRanked(item: RankedResult) {
     if (item.type === "track") {
       setCurrentTrack(item.item);
       playTrack(item.item.id).catch(() => {});
@@ -173,7 +188,33 @@ export function TopSearch() {
     inputRef.current?.blur();
   }
 
+  function openBrowse() {
+    navigate("/browse");
+    inputRef.current?.blur();
+  }
+
+  function openRecent(r: RecentSearch) {
+    useRecentSearches.getState().add(r);
+    if (r.kind === "query") {
+      setQuery(r.query);
+      pushedRef.current = r.query;
+      navigate(`/search?q=${encodeURIComponent(r.query)}`);
+      inputRef.current?.blur();
+    } else {
+      openRanked(r.result);
+    }
+  }
+
   function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (showRecents && (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter")) {
+      e.preventDefault();
+      const n = recentRows;
+      if (e.key === "ArrowDown") setSelectedIndex((i) => (i + 1) % n);
+      else if (e.key === "ArrowUp") setSelectedIndex((i) => (i - 1 + n) % n);
+      else if (recents[selectedIndex]) openRecent(recents[selectedIndex]);
+      else if (selectedIndex === recents.length) openBrowse();
+      return;
+    }
     if (e.key === "Escape") {
       e.preventDefault();
       inputRef.current?.blur();
@@ -214,9 +255,9 @@ export function TopSearch() {
           placeholder="What do you want to play?"
           spellCheck={false}
           aria-label="Search"
-          aria-expanded={open}
+          aria-expanded={open || showRecents}
           aria-controls="top-search-results"
-          aria-activedescendant={open ? `ts-opt-${selectedIndex}` : undefined}
+          aria-activedescendant={open ? `ts-opt-${selectedIndex}` : showRecents ? `ts-recent-${selectedIndex}` : undefined}
           aria-autocomplete="list"
           role="combobox"
         />
@@ -235,6 +276,92 @@ export function TopSearch() {
       </div>
 
       <AnimatePresence>
+        {showRecents && (
+          <motion.div
+            key="recents"
+            id="top-search-results"
+            role="listbox"
+            aria-label="Recent searches"
+            className="ts-pop glass-solid-fallback"
+            initial={instantOpenRef.current ? false : { opacity: 0, y: -6, scale: 0.97 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -4, scale: 0.98, transition: { duration: 0.12, ease: EASE_OUT } }}
+            transition={{ type: "spring", bounce: 0, duration: 0.28 }}
+            onMouseDown={(e) => e.preventDefault()}
+            style={{ x: "-50%" }}
+          >
+            {recents.length > 0 && (
+              <div className="ts-recent-head">
+                <span>Recent searches</span>
+                <button type="button" className="ts-recent-clear" onClick={() => useRecentSearches.getState().clear()}>
+                  Clear
+                </button>
+              </div>
+            )}
+            <div ref={listRef} className="ts-list scroll-y">
+              {recents.map((r, i) => {
+                const sel = selectedIndex === i;
+                const key = recentKey(r);
+                const m = r.kind === "query" ? null : rowMeta(r.result);
+                return (
+                  <div
+                    key={key}
+                    data-index={i}
+                    id={`ts-recent-${i}`}
+                    className="ts-row"
+                    role="option"
+                    aria-selected={sel}
+                    data-active={sel ? "true" : undefined}
+                    onClick={() => openRecent(r)}
+                    onMouseEnter={() => setSelectedIndex(i)}
+                  >
+                    {m ? (
+                      <div className={m.round ? "ts-art ts-art--round" : "ts-art"}>
+                        <CoverArt url={m.image} alt="" size={40} />
+                      </div>
+                    ) : (
+                      <div className="ts-art ts-art--icon"><Clock size={16} strokeWidth={2.2} /></div>
+                    )}
+                    <div className="ts-text">
+                      <p className="ts-title">{m ? m.title : (r as { query: string }).query}</p>
+                      <p className="ts-sub">{m ? m.sub : "Search"}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="tb-search-clear ts-reveal"
+                      aria-label="Remove from recent searches"
+                      onClick={(e) => { e.stopPropagation(); useRecentSearches.getState().remove(key); }}
+                    >
+                      <X size={12} strokeWidth={2.2} />
+                    </button>
+                  </div>
+                );
+              })}
+              {!isAppleAccount && (
+                <>
+                  {recents.length > 0 && <div className="ts-sep" role="presentation" />}
+                  <div
+                    data-index={recents.length}
+                    id={`ts-recent-${recents.length}`}
+                    className="ts-row ts-row--query"
+                    role="option"
+                    aria-selected={selectedIndex === recents.length}
+                    data-active={selectedIndex === recents.length ? "true" : undefined}
+                    onClick={openBrowse}
+                    onMouseEnter={() => setSelectedIndex(recents.length)}
+                  >
+                    <div className="ts-art ts-art--icon"><Sparkles size={16} strokeWidth={2.2} /></div>
+                    <div className="ts-text">
+                      <p className="ts-title">Browse all</p>
+                      <p className="ts-sub">Genres, moods, charts and podcasts</p>
+                    </div>
+                    <ChevronRight size={15} strokeWidth={2.2} className="ts-reveal ts-chev" aria-hidden />
+                  </div>
+                </>
+              )}
+            </div>
+          </motion.div>
+        )}
         {open && (
           <motion.div
             id="top-search-results"

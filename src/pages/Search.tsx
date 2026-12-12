@@ -42,6 +42,7 @@ import { TILE_GRID } from "../lib/layout";
 import { TilePresence } from "../components/ui/TilePresence";
 import { topResult as getTopResult, type TopResult } from "../lib/searchRank";
 import { useIsApple } from "../hooks/useProvider";
+import { BrowseLanding } from "./Browse";
 
 const CATEGORIES = ["all", "songs", "artists", "albums", "playlists", "podcasts"] as const;
 type Category = (typeof CATEGORIES)[number];
@@ -491,7 +492,8 @@ export default function Search() {
     );
   }
 
-  if (!query) return <Navigate to="/" replace />;
+  // nothing typed: Spotify's Browse (genres, moods, charts) in its place
+  if (!query) return isAppleAccount ? <Navigate to="/" replace /> : <BrowseLanding />;
 
   const hasResults = Boolean(
     data &&
