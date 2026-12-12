@@ -1,0 +1,264 @@
+/* Settings: a category nav on the left, one category's cards on the right. On
+   a narrow window the nav becomes a scrolling row above the cards. */
+.settings-page {
+  width: 100%;
+  max-width: 1000px;
+  margin: 0 auto;
+  padding-bottom: 60px;
+  box-sizing: border-box;
+}
+.settings-page > h1 {
+  margin: 0 0 clamp(18px, 2.5vw, 24px);
+  font-weight: 700;
+  color: var(--color-text-hi);
+}
+.settings-layout {
+  display: grid;
+  grid-template-columns: 184px minmax(0, 1fr);
+  gap: clamp(20px, 3vw, 36px);
+  align-items: start;
+}
+.settings-nav {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+/* the same language as the app's sidebar: 18px glyphs in a 26px slot, dimmed
+   by opacity (so crossing strokes don't double up), filled when selected.
+   Selection is a neutral pill, not the accent one, so it never competes with
+   the sidebar's own. */
+.settings-nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 8px 0 6px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--color-text);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, transform 120ms var(--ease-out, ease-out);
+}
+.settings-nav-item:active {
+  transform: scale(0.98);
+}
+.settings-nav-pill {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--color-surface-2, rgba(255, 255, 255, 0.07));
+}
+.settings-nav-icon,
+.settings-nav-label {
+  position: relative;
+}
+.settings-nav-icon {
+  width: 26px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  opacity: 0.55;
+  transition: opacity 150ms ease;
+}
+.settings-nav-item[aria-current="page"] {
+  color: var(--color-text-hi);
+  font-weight: 600;
+}
+.settings-nav-item[aria-current="page"] .settings-nav-icon {
+  opacity: 1;
+}
+@media (hover: hover) and (pointer: fine) {
+  .settings-nav-item:hover:not([aria-current="page"]) {
+    background: var(--color-hover, rgba(255, 255, 255, 0.06));
+    color: var(--color-text-hi);
+  }
+  .settings-nav-item:hover .settings-nav-icon {
+    opacity: 0.85;
+  }
+}
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: clamp(16px, 2vw, 22px);
+  min-width: 0;
+}
+@media (max-width: 760px) {
+  .settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .settings-nav {
+    position: static;
+    flex-direction: row;
+    overflow-x: auto;
+    scrollbar-width: none;
+    margin: 0 -4px;
+    padding: 0 4px 2px;
+  }
+  .settings-nav::-webkit-scrollbar {
+    display: none;
+  }
+  .settings-nav-item {
+    flex: none;
+    height: 32px;
+    padding: 0 12px 0 6px;
+    border-radius: 99px;
+    font-size: 12.5px;
+  }
+}
+
+/* a setting that can't be changed right now */
+.settings-row[data-disabled] > div:first-child {
+  opacity: 0.5;
+}
+
+/* ── equalizer ── */
+.eq-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.eq-preset {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--color-text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, transform 120ms var(--ease-out, ease-out);
+}
+.eq-preset:active:not(:disabled):not([data-custom]) {
+  transform: scale(0.96);
+}
+.eq-preset[aria-pressed="true"],
+.eq-preset[data-custom] {
+  background: var(--color-accent);
+  color: #fff;
+}
+/* "Custom" isn't a button: it shows, selected, once the bands no longer
+   match a preset. Its slot is always kept, so appearing never re-wraps the
+   row and shoves the sliders down mid-drag. */
+.eq-preset[data-custom] {
+  cursor: default;
+  transition: opacity 160ms var(--ease-out, ease-out), transform 160ms var(--ease-out, ease-out);
+}
+.eq-preset[data-custom][data-hidden] {
+  opacity: 0;
+  transform: scale(0.94);
+  transition-duration: 120ms;
+}
+/* equalizer off: the current preset is still marked, but not lit */
+.eq-presets[data-off] .eq-preset[aria-pressed="true"],
+.eq-presets[data-off] .eq-preset[data-custom] {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--color-text-hi);
+}
+.eq-preset:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+@media (hover: hover) and (pointer: fine) {
+  .eq-preset:not([data-custom]):not(:disabled):not([aria-pressed="true"]):hover {
+    background: rgba(255, 255, 255, 0.11);
+    color: var(--color-text-hi);
+  }
+}
+.eq-bands {
+  display: grid;
+  grid-template-columns: repeat(10, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px 0 0;
+}
+.eq-band {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  transition: opacity 160ms ease-out;
+}
+.eq-band[data-dim] {
+  opacity: 0.45;
+}
+.eq-band-db,
+.eq-band-hz {
+  font-size: 10.5px;
+  color: var(--color-text-dim);
+}
+.eq-band-db {
+  color: var(--color-text);
+  font-weight: 600;
+  min-height: 14px;
+}
+.eq-band-track {
+  position: relative;
+  width: 28px;
+  height: 140px;
+  border-radius: 8px;
+  cursor: ns-resize;
+  touch-action: none;
+  outline-offset: 2px;
+}
+.eq-band-track::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 4px;
+  margin-left: -2px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.1);
+}
+.eq-band-zero {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  top: 50%;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.18);
+}
+.eq-band-fill {
+  position: absolute;
+  left: 50%;
+  width: 4px;
+  margin-left: -2px;
+  border-radius: 2px;
+  background: var(--color-accent);
+}
+.eq-band-thumb {
+  position: absolute;
+  left: 50%;
+  width: 14px;
+  height: 14px;
+  margin-left: -7px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+@media (prefers-reduced-motion: reduce) {
+  .settings-nav-item,
+  .eq-preset,
+  .eq-band {
+    transition: none;
+  }
+  .settings-nav-item:active,
+  .eq-preset:active {
+    transform: none;
+  }
+}

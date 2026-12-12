@@ -13,6 +13,12 @@ import { requestNotificationPermission } from "../api/media";
 // what the sidebar's last section lists: only what you pinned, or every
 // playlist in your library
 export type SidebarMode = "pins" | "playlists";
+// the player bar: a floating capsule, or a full-width bar along the card's foot
+export type PlayerStyle = "island" | "dock";
+// the immersive view's artwork: full bleed down the left, or a framed cover
+export type ImmersiveArt = "edge" | "classic";
+// the interface font: Musique's own, or the operating system's
+export type UiFont = "musique" | "system";
 
 interface PrefsStore {
   // audio streaming bitrate (96: Normal, 160: High, 320: Very high)
@@ -42,6 +48,13 @@ interface PrefsStore {
   // play the artist's canvas (looping video) in place of the cover
   showCanvas: boolean;
   setShowCanvas: (v: boolean) => void;
+
+  playerStyle: PlayerStyle;
+  setPlayerStyle: (v: PlayerStyle) => void;
+  immersiveArt: ImmersiveArt;
+  setImmersiveArt: (v: ImmersiveArt) => void;
+  uiFont: UiFont;
+  setUiFont: (v: UiFont) => void;
 
   // reveal synced backing vocals with their main lyric, including overlaps
   autoHideSublyrics: boolean;
@@ -107,6 +120,12 @@ export const usePrefsStore = create<PrefsStore>()(
 
       showCanvas: true,
       setShowCanvas: (v) => set({ showCanvas: v }),
+      playerStyle: "island",
+      setPlayerStyle: (v) => set({ playerStyle: v }),
+      immersiveArt: "edge",
+      setImmersiveArt: (v) => set({ immersiveArt: v }),
+      uiFont: "musique",
+      setUiFont: (v) => set({ uiFont: v }),
 
       autoHideSublyrics: true,
       setAutoHideSublyrics: (v) => set({ autoHideSublyrics: v }),
