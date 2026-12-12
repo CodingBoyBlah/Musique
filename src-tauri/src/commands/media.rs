@@ -15,24 +15,27 @@ pub async fn update_now_playing(
     artist:      String,
     album:       String,
     cover_url:   Option<String>,
-    track_url:   Option<String>,
     duration_ms: u64,
     position_ms: u64,
 ) -> Result<(), AppError> {
     let s = app.state::<AppState>();
     let _ = s.media_tx.try_send(MediaMsg::NowPlaying {
-        title, artist, album, cover_url, track_url, duration_ms, position_ms,
+        title, artist, album, cover_url, duration_ms, position_ms,
     });
     Ok(())
 }
 
-/// enable/disable discord rich presence (general settings). the media controls
-/// thread owns the discord client so we just pass the toggle along
+/// Discord Rich Presence. The frontend sends the whole player state (from the
+/// player store, which every backend and provider feeds) on every change, so
+/// turning the setting on mid-song shows the song straight away.
 #[tauri::command]
-pub async fn set_discord_enabled(app: AppHandle, enabled: bool) -> Result<(), AppError> {
-    let s = app.state::<AppState>();
-    let _ = s.media_tx.try_send(MediaMsg::SetDiscordEnabled(enabled));
-    Ok(())
+pub fn set_discord_presence(
+    enabled:     bool,
+    track:       Option<crate::discord::Meta>,
+    position_ms: u64,
+    playing:     bool,
+) {
+    crate::discord::handle().set(crate::discord::State { enabled, track, position_ms, playing });
 }
 
 /// displays a native desktop notification when a new track starts playing

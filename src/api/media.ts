@@ -1,7 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { TrackItem } from "../types/spotify";
-import { isApple } from "../hooks/useProvider";
-import { appleMusicUrl } from "../lib/share";
 
 export function updateNowPlaying(track: TrackItem, positionMs = 0): void {
   invoke("update_now_playing", {
@@ -9,21 +7,11 @@ export function updateNowPlaying(track: TrackItem, positionMs = 0): void {
     artist:     track.artists.map((a) => a.name).join(", "),
     album:      track.album?.name ?? "",
     coverUrl:   track.album?.image_url ?? null,
-    trackUrl:   track.id
-      ? isApple()
-        ? appleMusicUrl("track", track.id)
-        : track.id.startsWith("spotify:episode:")
-        ? `https://open.spotify.com/episode/${track.id.slice("spotify:episode:".length)}`
-        : `https://open.spotify.com/track/${track.id}`
-      : null,
     durationMs: track.duration_ms,
     positionMs,
   }).catch(() => {});
 }
 
-export function setDiscordEnabled(enabled: boolean): void {
-  invoke("set_discord_enabled", { enabled }).catch(() => {});
-}
 
 import {
   isPermissionGranted,
