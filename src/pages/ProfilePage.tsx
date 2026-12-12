@@ -2,7 +2,9 @@ import { useState, useMemo } from "react";
 import { useParams } from "react-router-dom";
 import { motion } from "framer-motion";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, UserPlus, Link2 } from "@/lib/icons";
+import { Check, UserPlus, Link2, Pencil } from "@/lib/icons";
+import { EditProfileDialog } from "../components/ui/EditProfileDialog";
+import { useIsApple } from "../hooks/useProvider";
 import {
   getUserProfile,
   getUserFollowers,
@@ -73,6 +75,8 @@ export default function ProfilePage() {
   const { id } = useParams<{ id: string }>();
   const myId = useAuthStore((s) => s.userId);
   const isMe = !id || id === myId;
+  const isApple = useIsApple();
+  const [editOpen, setEditOpen] = useState(false);
   const profileId = isMe ? null : id!;
   const [tab, setTab] = useState<Tab>("overview");
   const qc = useQueryClient();
@@ -189,6 +193,19 @@ export default function ProfilePage() {
               </motion.button>
             </Tooltip>
           )}
+          {isMe && !isApple && (
+            <motion.button
+              type="button"
+              className="ghost-pill focus-ring"
+              onClick={() => setEditOpen(true)}
+              whileTap={PRESS}
+              transition={PRESS_TRANSITION}
+              style={{ height: 36, padding: "0 16px", borderRadius: 99, color: "#ffffff", fontSize: 13, fontWeight: 600, display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}
+            >
+              <Pencil size={14} strokeWidth={2.2} />
+              <span>Edit profile</span>
+            </motion.button>
+          )}
           <motion.button
             type="button"
             className="ghost-pill focus-ring"
@@ -202,6 +219,7 @@ export default function ProfilePage() {
           </motion.button>
         </div>
       </PageHeader>
+      {isMe && <EditProfileDialog open={editOpen} onClose={() => setEditOpen(false)} name={data.name} imageUrl={data.image_url} />}
 
       <div style={{ display: "flex", flexDirection: "column", gap: "clamp(28px, 4vw, 44px)", paddingTop: 8 }}>
         {tab !== "overview" ? (
