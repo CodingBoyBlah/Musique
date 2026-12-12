@@ -11,6 +11,7 @@ mod auth;
 mod commands;
 mod diagnostics;
 pub use diagnostics::sync_probe;
+pub use native::probe as native_probe;
 pub use lyrics::sync_probe::apple_sync_probe;
 pub use widevine::{probe as widevine_probe, serve_host as widevine_host, HOST_ARG as WIDEVINE_HOST_ARG};
 
@@ -806,6 +807,7 @@ mod errors;
 mod http;
 mod internal;
 mod lastfm;
+mod native;
 mod library;
 mod lyrics;
 mod media_controls;
@@ -1165,6 +1167,8 @@ pub fn run() {
                     tokens.await.unwrap_or(None),
                 )
                 .await;
+                // a native sign-in's Web API calls are answered from spclient
+                native::init(&pool).await;
                 handle.manage(state::AppState {
                     db: pool,
                     auth: Arc::new(RwLock::new(auth_state)),
@@ -1183,6 +1187,11 @@ pub fn run() {
             // Soloist is a separate program; one the listener turned on is
             // started with the app so it is signed in by the first play
             tauri::async_runtime::spawn(commands::soloist::start_if_enabled(app.handle().clone()));
+            // the native engine's Connect device, when it is the player and wanted
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move { native::connect::apply(&handle).await });
+            }
 
             if std::env::var_os("MUSIQUE_ENGINE_PROBE").is_some() {
                 let probe = app.handle().clone();
@@ -1324,6 +1333,9 @@ pub fn run() {
             commands::settings::get_setting,
             commands::settings::set_setting,
             commands::settings::get_all_settings,
+            commands::pins::pins_list,
+            commands::pins::pins_add,
+            commands::pins::pins_remove,
             commands::credentials::save_credentials,
             commands::credentials::get_credentials,
             commands::credentials::validate_credentials,
@@ -1338,6 +1350,8 @@ pub fn run() {
             commands::apple::apple_sign_in,
             commands::apple::apple_sign_in_with_token,
             commands::apple::apple_cancel_sign_in,
+            commands::apple::apple_library_pins,
+            commands::apple::apple_set_pin,
             commands::widevine::widevine_status,
             commands::widevine::widevine_license_text,
             commands::widevine::widevine_install,
@@ -1352,11 +1366,13 @@ pub fn run() {
             commands::internal::get_tracks_metadata,
             commands::social::get_friend_activity,
             commands::stats::get_listening_stats,
+            commands::stats::get_spotify_stats,
             commands::social::get_jam,
             commands::social::start_jam,
             commands::social::join_jam,
             commands::social::leave_jam,
             commands::social::set_jam_queue_only,
+            commands::social::set_jam_volume_control,
             commands::social::kick_jam_member,
             commands::social::jam_command,
             commands::playback::get_connect_state,
@@ -1368,7 +1384,33 @@ pub fn run() {
             commands::playback::connect_set_shuffle,
             commands::playback::connect_set_repeat,
             commands::playback::jam_hold,
+            commands::playback::jam_load_paused,
+            commands::playback::native_connect_queue,
             commands::home_feed::get_home_feed,
+            commands::home_feed::get_home_section,
+            commands::browse::get_browse_all,
+            commands::browse::get_browse_page,
+            commands::browse::get_browse_section,
+            commands::folders::create_playlist_folder,
+            commands::folders::rename_playlist_folder,
+            commands::folders::delete_playlist_folder,
+            commands::folders::move_to_playlist_folder,
+            commands::folders::move_playlist_track,
+            commands::collection_sets::get_hidden_tracks,
+            commands::collection_sets::set_track_hidden,
+            commands::collection_sets::get_taste_excluded,
+            commands::collection_sets::set_taste_excluded,
+            commands::collection_sets::get_saved_episode_ids,
+            commands::collection_sets::set_episode_saved,
+            commands::recents::get_recents,
+            commands::track_page::get_track_page,
+            commands::track_page::get_similar_albums,
+            commands::playlist_social::create_playlist_invite,
+            commands::playlist_social::get_playlist_collaborators,
+            commands::profile_edit::set_display_name,
+            commands::profile_edit::set_profile_image,
+            commands::profile_edit::remove_profile_image,
+            commands::internal::get_playlist_recommendations,
             commands::artist_extras::get_artist_extras,
             commands::artist_extras::get_artist_overview,
             commands::internal::get_canvas,
@@ -1385,6 +1427,7 @@ pub fn run() {
             commands::episode_extras::get_episode_media,
             commands::podcasts::get_show_episodes,
             commands::podcasts::get_episode,
+            commands::podcasts::get_episodes,
             commands::podcasts::get_saved_shows,
             commands::podcasts::save_show,
             commands::podcasts::unsave_show,
@@ -1404,6 +1447,13 @@ pub fn run() {
             commands::playback::preload_track,
             commands::playback::get_playback_backend,
             commands::playback::set_playback_backend,
+            commands::playback::get_connect_device,
+            commands::playback::set_connect_device,
+            commands::storage::get_storage_usage,
+            commands::storage::clear_audio_cache,
+            commands::storage::clear_old_backups,
+            commands::storage::get_keep_played_tracks,
+            commands::storage::set_keep_played_tracks,
             commands::playback::get_equalizer,
             commands::playback::set_equalizer,
             commands::playback::get_volume_curve,
@@ -1430,6 +1480,7 @@ pub fn run() {
             commands::playback::get_output_latency_ms,
             commands::library::sync_library,
             commands::library::get_liked_songs,
+            commands::library::get_liked_songs_by_artist,
             commands::library::get_liked_songs_count,
             commands::library::get_my_playlists,
             commands::library::get_saved_albums,
@@ -1457,7 +1508,7 @@ pub fn run() {
             commands::library::unfollow_playlist,
             commands::library::is_playlist_followed,
             commands::media::update_now_playing,
-            commands::media::set_discord_enabled,
+            commands::media::set_discord_presence,
             commands::media::show_playback_notification,
             commands::window::set_window_effect,
             commands::window::get_backdrop_active,

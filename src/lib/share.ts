@@ -27,7 +27,7 @@ export function spotifyUrl(kind: ShareKind, id: string): string {
 export const serviceLinkLabel = (): string => (isApple() ? "Copy Apple Music link" : "Copy Spotify link");
 
 // copy text to clipboard, with an execCommand fallback for odd contexts
-async function copy(text: string): Promise<boolean> {
+export async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
     return true;
@@ -55,7 +55,7 @@ export async function shareSpotifyLink(kind: ShareKind, id: string) {
     toast.error("This is only in your library, so it has no public link");
     return;
   }
-  const ok = await copy(url);
+  const ok = await copyText(url);
   if (ok) toast(isApple() ? "Apple Music link copied" : "Spotify link copied");
   else toast.error("Couldn't copy link");
 }
@@ -74,7 +74,7 @@ export async function shareUniversalLink(kind: ShareKind, id: string) {
   } catch {
     /* keep the fallback link */
   }
-  const ok = await copy(link);
+  const ok = await copyText(link);
   if (ok) toast("Universal link copied");
   else toast.error("Couldn't copy link");
 }

@@ -29,7 +29,12 @@ export type RouteKey =
   | "playground"
   | "profile"
   | "show"
-  | "stats";
+  | "stats"
+  | "browse"
+  | "browse-section"
+  | "recents"
+  | "track"
+  | "home-section";
 
 type RouteLoader = () => Promise<unknown>;
 type ComponentModule = { default: ComponentType<any> };
