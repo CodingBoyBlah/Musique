@@ -32,3 +32,7 @@ dist-ssr
 
 # Local screen recordings / capture scratch - never commit
 *.mp4
+
+# Visual test harness (mocks the Tauri backend in a browser) - local only
+harness.html
+__harness/

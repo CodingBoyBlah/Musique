@@ -40,7 +40,6 @@ export default defineConfig(async () => ({
       
       ignored: [
         "**/src-tauri/**",
-        "**/drizzle/**",
         "**/db/**",
         "**/.git/**",
         "**/node_modules/**",
